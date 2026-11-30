@@ -12,7 +12,7 @@
   [![Platform](https://img.shields.io/badge/Platform-Nintendo_Switch-red.svg)](https://www.nintendo.com/)
   [![Upstream](https://img.shields.io/badge/Forked_From-shodowlo%2FNX--torrent--player-green.svg)](https://github.com/shodowlo/NX-torrent-player)
 
-  **Русский** • [English](README.en.md) • [Что нового](CHANGELOG.md)
+  **Русский** • [English](README.en.md) • [简体中文](README.zh-CN.md) • [Что нового](CHANGELOG.md)
 </div>
 
 ---
