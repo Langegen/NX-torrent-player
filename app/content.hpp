@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -36,6 +39,11 @@ struct Item
     int runtimeMin = 0;               // film length or a typical episode
     int seasonCount = 0;              // series only
     double popularity = 0.0;
+    std::string seriesStatus;         // TMDB "status" ("Returning Series", "Ended", ...)
+    int nextEpSeason = 0;             // TMDB next_episode_to_air
+    int nextEpNumber = 0;
+    std::string nextEpAirDate;        // "YYYY-MM-DD"
+    std::string nextEpName;
 
     bool isSeries() const { return kind == Kind::Series; }
     // "movie" / "series": Stremio's names for the two.
@@ -93,5 +101,85 @@ struct Details
     std::vector<Person> cast;        // actors
     std::vector<Item> similar;       // TMDB's recommendations, same kind
 };
+
+// Parses the leading "YYYY-MM-DD" from an ISO date (accepts trailing "T...").
+inline bool parseIsoDate(const std::string& iso, int& y, int& m, int& d)
+{
+    if (iso.size() < 10 || iso[4] != '-' || iso[7] != '-') return false;
+    for (int i : { 0, 1, 2, 3, 5, 6, 8, 9 })
+        if (iso[(size_t)i] < '0' || iso[(size_t)i] > '9') return false;
+    y = std::atoi(iso.c_str());
+    m = std::atoi(iso.c_str() + 5);
+    d = std::atoi(iso.c_str() + 8);
+    return y >= 1900 && y <= 2200 && m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+
+// Formats "YYYY-MM-DD" (or ISO-8601) into a compact localized date string:
+//   ru -> "19 дек 2026"
+//   fr -> "19 déc. 2026"
+//   en -> "Dec 19, 2026"
+inline std::string formatAirDate(const std::string& iso, const std::string& lang = "en")
+{
+    int y = 0, m = 0, d = 0;
+    if (!parseIsoDate(iso, y, m, d))
+    {
+        // Fallback: 4-digit year prefix if present.
+        if (iso.size() >= 4 && iso[0] >= '1' && iso[0] <= '2' &&
+            iso[1] >= '0' && iso[1] <= '9' && iso[2] >= '0' && iso[2] <= '9' &&
+            iso[3] >= '0' && iso[3] <= '9')
+            return iso.substr(0, 4);
+        return "";
+    }
+    char buf[48];
+    if (lang == "ru")
+    {
+        static const char* const kRu[] = {
+            "\xD1\x8F\xD0\xBD\xD0\xB2", "\xD1\x84\xD0\xB5\xD0\xB2",
+            "\xD0\xBC\xD0\xB0\xD1\x80", "\xD0\xB0\xD0\xBF\xD1\x80",
+            "\xD0\xBC\xD0\xB0\xD1\x8F", "\xD0\xB8\xD1\x8E\xD0\xBD",
+            "\xD0\xB8\xD1\x8E\xD0\xBB", "\xD0\xB0\xD0\xB2\xD0\xB3",
+            "\xD1\x81\xD0\xB5\xD0\xBD", "\xD0\xBE\xD0\xBA\xD1\x82",
+            "\xD0\xBD\xD0\xBE\xD1\x8F", "\xD0\xB4\xD0\xB5\xD0\xBA"
+        };
+        std::snprintf(buf, sizeof(buf), "%d %s %d", d, kRu[m - 1], y);
+    }
+    else if (lang == "fr")
+    {
+        static const char* const kFr[] = {
+            "janv.", "f\xC3\xA9vr.", "mars", "avr.", "mai", "juin",
+            "juil.", "ao\xC3\xBBt", "sept.", "oct.", "nov.", "d\xC3\xA9""c."
+        };
+        std::snprintf(buf, sizeof(buf), "%d %s %d", d, kFr[m - 1], y);
+    }
+    else
+    {
+        static const char* const kEn[] = {
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+        };
+        std::snprintf(buf, sizeof(buf), "%s %d, %d", kEn[m - 1], d, y);
+    }
+    return buf;
+}
+
+// True when `iso` is strictly after today's local date. `todayYmd` (YYYYMMDD)
+// overrides the system clock for unit tests. Returns false when the console
+// clock is unset (< 2020) so old episodes are never mislabelled as upcoming.
+inline bool isFutureAirDate(const std::string& iso, int todayYmd = 0)
+{
+    int y = 0, m = 0, d = 0;
+    if (!parseIsoDate(iso, y, m, d)) return false;
+    int ymd = y * 10000 + m * 100 + d;
+    if (todayYmd <= 0)
+    {
+        std::time_t now = std::time(nullptr);
+        struct std::tm* lt = std::localtime(&now);
+        if (!lt) return false;
+        int cy = lt->tm_year + 1900;
+        if (cy < 2020) return false;
+        todayYmd = cy * 10000 + (lt->tm_mon + 1) * 100 + lt->tm_mday;
+    }
+    return ymd > todayYmd;
+}
 
 } // namespace content

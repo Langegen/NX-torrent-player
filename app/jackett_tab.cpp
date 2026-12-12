@@ -975,11 +975,29 @@ class JackettView
             return true;
         });
 
-        // Action Y: Save to Local
+        // Action Y: Download video or Save .torrent to Local
         row->registerAction(
-            tr("Save to Local"), brls::BUTTON_Y,
+            tr("Actions"), brls::BUTTON_Y,
             [this, itemCopy](brls::View*) {
-                saveItem(itemCopy);
+                std::vector<std::string> opts = {
+                    tr("Download video"),
+                    tr("Save .torrent to Local"),
+                };
+                auto* dd = new brls::Dropdown(
+                    tr("Actions"), opts, [](int) {}, -1,
+                    [this, itemCopy](int sel) {
+                        if (sel == 0)
+                        {
+                            PlayHint hint;
+                            hint.title = itemCopy.title;
+                            downloadJackettItem(itemCopy, hint);
+                        }
+                        else if (sel == 1)
+                        {
+                            saveItem(itemCopy);
+                        }
+                    });
+                brls::Application::pushActivity(new brls::Activity(dd));
                 return true;
             },
             false, false, brls::SOUND_CLICK);

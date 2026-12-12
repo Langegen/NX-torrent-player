@@ -55,10 +55,12 @@
 #include "android_bridge.hpp"
 #include "browse.hpp"
 #include "config.hpp"
+#include "downloads.hpp"
 #include "platform_ui.hpp"
 #include "player.hpp"
 #include "settings.hpp"
 #include "theme.hpp"
+#include "torrent_play.hpp"
 #include "update.hpp"
 #include "stremio.hpp"
 #include "http.hpp"
@@ -586,7 +588,7 @@ std::vector<TorrentEntry> scanTorrents(const std::string& dir)
 }
 
 // One playable file inside a torrent.
-struct VideoFile
+struct LocalVideoEntry
 {
     int index;         // into torrent_meta.files
     std::string name;  // last path component
@@ -594,7 +596,7 @@ struct VideoFile
 };
 
 // The video files of a loaded torrent, with picker labels (unsorted).
-std::vector<VideoFile> videoFilesOf(const torrent_meta* m)
+std::vector<LocalVideoEntry> localVideoFilesOf(const torrent_meta* m)
 {
     std::vector<int> idx;
     std::vector<std::string> paths;
@@ -605,23 +607,23 @@ std::vector<VideoFile> videoFilesOf(const torrent_meta* m)
         paths.push_back(m->files[i].path);
     }
     std::vector<std::string> names = pickerNames(paths);
-    std::vector<VideoFile> out;
+    std::vector<LocalVideoEntry> out;
     for (size_t k = 0; k < idx.size(); k++)
         out.push_back({ idx[k], names[k], m->files[idx[k]].length });
     return out;
 }
 
 // The video files a .torrent holds, in natural order. Empty if it cannot be read.
-std::vector<VideoFile> torrentVideoFiles(const std::string& path)
+std::vector<LocalVideoEntry> torrentVideoFiles(const std::string& path)
 {
-    std::vector<VideoFile> out;
+    std::vector<LocalVideoEntry> out;
     // ~70 KB: too big for the stack of whatever thread we are called on.
     torrent_meta* m = (torrent_meta*)std::calloc(1, sizeof(torrent_meta));
     if (!m) return out;
     char err[128] = { 0 };
     if (torrent_load(m, path.c_str(), err, sizeof(err)) == 0)
     {
-        out = videoFilesOf(m);
+        out = localVideoFilesOf(m);
         torrent_unload(m);
     }
     else
@@ -629,7 +631,7 @@ std::vector<VideoFile> torrentVideoFiles(const std::string& path)
         brls::Logger::warning("[files] torrent_load failed for {}: {}", path, err);
     }
     std::free(m);
-    std::sort(out.begin(), out.end(), [](const VideoFile& a, const VideoFile& b) {
+    std::sort(out.begin(), out.end(), [](const LocalVideoEntry& a, const LocalVideoEntry& b) {
         return naturalCompare(a.name, b.name);
     });
     return out;
@@ -639,7 +641,7 @@ std::vector<VideoFile> torrentVideoFiles(const std::string& path)
 // list writes a "no video" marker (index -1) so the magnet is still marked
 // resolved and the player can say so instead of re-fetching every time. Only
 // called once per magnet (when its files were not cached).
-void cacheMagnetFiles(const std::string& hash, const std::vector<VideoFile>& vids,
+void cacheMagnetFiles(const std::string& hash, const std::vector<LocalVideoEntry>& vids,
                       int64_t totalLen)
 {
     if (hash.empty()) return;
@@ -691,9 +693,9 @@ int64_t magnetCachedTotal(const std::string& hash)
 
 // The cached video files for a magnet, largest first. Empty if not cached OR if
 // the magnet has no video (use magnetFilesCached to tell the two apart).
-std::vector<VideoFile> magnetCachedFiles(const std::string& hash)
+std::vector<LocalVideoEntry> magnetCachedFiles(const std::string& hash)
 {
-    std::vector<VideoFile> out;
+    std::vector<LocalVideoEntry> out;
     if (hash.empty()) return out;
     std::string body;
     if (!readMagnetFiles(body)) return out;
@@ -717,7 +719,7 @@ std::vector<VideoFile> magnetCachedFiles(const std::string& hash)
         if (index < 0) continue;  // the "no video" marker
         out.push_back({ index, nm, size });
     }
-    std::sort(out.begin(), out.end(), [](const VideoFile& a, const VideoFile& b) {
+    std::sort(out.begin(), out.end(), [](const LocalVideoEntry& a, const LocalVideoEntry& b) {
         return naturalCompare(a.name, b.name);
     });
     return out;
@@ -735,7 +737,7 @@ class LocalTabRoot : public brls::Box
 // Play `source` (a .torrent path or a magnet URI): no video -> an error; one ->
 // play it; several -> ask which file first.
 void pickAndPlay(const std::string& source, const std::string& title,
-                 const std::vector<VideoFile>& vids)
+                 const std::vector<LocalVideoEntry>& vids)
 {
     if (vids.empty())
     {
@@ -1140,7 +1142,7 @@ void resolveMagnetNames(std::shared_ptr<bool> alive,
                 total = m->total_len;  // whole-torrent size, like torrentScanInfo
                 // Extract + cache its video files (largest first) in the same
                 // fetch, so playing it can offer a picker with no extra wait.
-                std::vector<VideoFile> vids = videoFilesOf(m);
+                std::vector<LocalVideoEntry> vids = localVideoFilesOf(m);
                 torrent_unload(m);
                 if (!magnetFilesCached(magnetHash(magnet)))
                     cacheMagnetFiles(magnetHash(magnet), vids, total);
@@ -1198,9 +1200,20 @@ void deleteEntryRow(brls::Box* list, brls::Box* row, const TorrentEntry& e,
 }
 
 // Y on a row: confirm, then delete it (removes the magnet, or the .torrent file).
+// X on a row: queue the torrent/magnet for downloading to local storage.
 void registerRowDelete(brls::Box* list, brls::Box* row, TorrentEntry e,
                        std::shared_ptr<MagnetWidgets> widgets)
 {
+    row->registerAction(
+        tr("Download"), brls::BUTTON_X,
+        [e](brls::View*) {
+            PlayHint hint;
+            hint.title = e.name;
+            if (e.isMagnet) downloadMagnet(e.path, hint);
+            else downloadTorrentFile(e.path, hint);
+            return true;
+        },
+        false, false, brls::SOUND_CLICK);
     row->registerAction(
         tr("Delete"), brls::BUTTON_Y,
         [list, row, e, widgets](brls::View*) {
@@ -1218,9 +1231,88 @@ void registerRowDelete(brls::Box* list, brls::Box* row, TorrentEntry e,
         false, false, brls::SOUND_NONE);
 }
 
-// The local list -- .torrent files AND magnet.txt entries, in one section.
-// Magnets still resolving their name are shown first, with a spinner, and update
-// in place once the name comes in (no relaunch needed).
+struct DownloadRowWidgets
+{
+    std::string id;
+    brls::Label* detail = nullptr;
+    brls::Box* barFill  = nullptr;
+    float trackWidth    = 0.0f;
+};
+
+std::string formatDownloadDetail(const downloads::Task& t)
+{
+    int pct = (t.totalBytes > 0)
+                  ? (int)((double)t.downloadedBytes * 100.0 / (double)t.totalBytes + 0.5)
+                  : 0;
+    if (pct > 100) pct = 100;
+
+    if (t.status == downloads::Status::Failed)
+        return std::string(tr("Failed: ")) + (t.error.empty() ? tr("Download failed") : t.error);
+
+    std::string state = t.status == downloads::Status::Downloading ? tr("Downloading")
+                      : t.status == downloads::Status::Queued      ? tr("Queued")
+                      : t.status == downloads::Status::Paused      ? tr("Paused")
+                                                                   : tr("Completed");
+    std::string out = state;
+    if (t.totalBytes > 0)
+    {
+        out += " \xC2\xB7 " + std::to_string(pct) + "% \xC2\xB7 " +
+               downloads::formatBytes(t.downloadedBytes) + " / " +
+               downloads::formatBytes(t.totalBytes);
+    }
+    else if (t.downloadedBytes > 0)
+    {
+        out += " \xC2\xB7 " + downloads::formatBytes(t.downloadedBytes);
+    }
+    if (t.status == downloads::Status::Downloading && t.speedBps > 1024.0)
+    {
+        char sp[32];
+        std::snprintf(sp, sizeof(sp), " \xC2\xB7 %.1f%s",
+                      t.speedBps / (1024.0 * 1024.0), tr(" MB/s"));
+        out += sp;
+        if (t.totalBytes > t.downloadedBytes)
+        {
+            int etaSec = (int)((double)(t.totalBytes - t.downloadedBytes) / t.speedBps);
+            if (etaSec > 0 && etaSec < 360000)
+            {
+                int h = etaSec / 3600;
+                int m = (etaSec % 3600) / 60;
+                int s = etaSec % 60;
+                char eb[48];
+                if (h > 0) std::snprintf(eb, sizeof(eb), " \xC2\xB7 %d%s %02d%s", h, tr("h"), m, tr("m"));
+                else if (m > 0) std::snprintf(eb, sizeof(eb), " \xC2\xB7 %d%s %02d%s", m, tr("m"), s, tr("s"));
+                else std::snprintf(eb, sizeof(eb), " \xC2\xB7 %d%s", s, tr("s"));
+                out += eb;
+            }
+        }
+    }
+    return out;
+}
+
+std::string formatStorageBanner(const downloads::StorageInfo& st)
+{
+    std::string out = tr("Storage: ");
+    if (st.freeBytes >= 0)
+    {
+        out += downloads::formatBytes(st.freeBytes) + std::string(" ") + tr("free");
+        if (st.totalBytes > 0)
+            out += " / " + downloads::formatBytes(st.totalBytes);
+    }
+    else
+    {
+        out += tr("Unknown");
+    }
+    if (!st.fsLabel.empty())
+    {
+        out += " \xC2\xB7 " + st.fsLabel;
+        if (!st.supportsLargeFiles)
+            out += std::string(" (") + tr("max 4 GB per file") + ")";
+    }
+    return out;
+}
+
+// The local list -- Downloaded videos + active downloads + .torrent files AND
+// magnet.txt entries.
 brls::View* buildLocalTab()
 {
     auto items   = scanTorrents(APPDATA_TORRENTS "/");
@@ -1260,13 +1352,10 @@ brls::View* buildLocalTab()
             it->second.spinner->setVisibility(brls::Visibility::GONE);
         if (it->second.name && !name.empty())
             it->second.name->setText(name);
-        // Blank on failure: the row keeps an empty size slot rather than claiming
-        // a wrong one, and the next launch will try again.
         if (it->second.size)
             it->second.size->setText(humanSize(total));
     };
 
-    // A magnet's turn begins: drop its "(waiting)" suffix and show its spinner.
     std::function<void(const std::string&)> onStart =
         [widgets](const std::string& magnet) {
             auto it = widgets->find(magnetHash(magnet));
@@ -1277,13 +1366,258 @@ brls::View* buildLocalTab()
                 it->second.spinner->setVisibility(brls::Visibility::VISIBLE);
         };
 
-    // "Add magnet" at the top: adds it to the list (and magnet.txt) via the
-    // on-screen keyboard, and resolves its name in the background. Does not play.
+    // Top row: "+ Add magnet" button + SD/storage free space & filesystem info.
+    auto* topBar = new brls::Box();
+    topBar->setAxis(brls::Axis::ROW);
+    topBar->setAlignItems(brls::AlignItems::CENTER);
+    topBar->setJustifyContent(brls::JustifyContent::SPACE_BETWEEN);
+    topBar->setMarginBottom(14.0f);
+
     auto* addBtn = new brls::Button();
     addBtn->setText(tr("+  Add magnet"));
-    addBtn->setMarginBottom(14.0f);
-    addBtn->registerClickAction([list, widgets, alive, onStart, onEach](brls::View*) {
-        promptMagnetInput([list, widgets, alive, onStart, onEach](std::string magnet) {
+    addBtn->setShrink(0.0f);
+    topBar->addView(addBtn);
+
+    auto* storageLbl = new brls::Label();
+    storageLbl->setText(formatStorageBanner(downloads::queryStorage(APPDATA_DOWNLOADS)));
+    storageLbl->setFontSize(16.0f);
+    storageLbl->setTextColor(theme::textDim());
+    storageLbl->setMarginLeft(16.0f);
+    storageLbl->setSingleLine(true);
+    topBar->addView(storageLbl);
+    list->addView(topBar);
+
+    // Downloads & completed local videos container (refreshed cleanly on changes).
+    auto* downloadsBox = new brls::Box();
+    downloadsBox->setAxis(brls::Axis::COLUMN);
+    list->addView(downloadsBox);
+
+    auto* torrentsBox = new brls::Box();
+    torrentsBox->setAxis(brls::Axis::COLUMN);
+    list->addView(torrentsBox);
+
+    auto* emptyBox = new brls::Box();
+    emptyBox->setAxis(brls::Axis::COLUMN);
+    list->addView(emptyBox);
+
+    struct DlUiState
+    {
+        uint32_t seenGen = 0;
+        std::vector<std::pair<std::string, downloads::Status>> activeSig;
+        std::vector<std::string> completedSig;
+        std::vector<DownloadRowWidgets> rowWidgets;
+        bool hasTorrents = false;
+    };
+    auto dlUi = std::make_shared<DlUiState>();
+    dlUi->hasTorrents = !items.empty();
+
+    auto rebuildDownloads = std::make_shared<std::function<void(bool)>>();
+    *rebuildDownloads = [downloadsBox, emptyBox, storageLbl, addBtn, dlUi, alive,
+                         rebuildDownloads](bool force) {
+        if (!*alive) return;
+        auto tasks  = downloads::snapshot();
+        auto videos = downloads::listLocalVideos(APPDATA_DOWNLOADS);
+
+        std::vector<downloads::Task> pending;
+        std::vector<std::pair<std::string, downloads::Status>> curActiveSig;
+        for (const auto& t : tasks)
+        {
+            if (t.status == downloads::Status::Completed) continue;
+            pending.push_back(t);
+            curActiveSig.push_back({ t.id, t.status });
+        }
+        std::vector<std::string> curCompletedSig;
+        for (const auto& v : videos) curCompletedSig.push_back(v.path);
+
+        // Fast path: same rows, just update progress/speed text in place (zero focus disruption).
+        if (!force && curActiveSig == dlUi->activeSig && curCompletedSig == dlUi->completedSig)
+        {
+            for (size_t i = 0; i < pending.size() && i < dlUi->rowWidgets.size(); i++)
+            {
+                if (dlUi->rowWidgets[i].detail)
+                    dlUi->rowWidgets[i].detail->setText(formatDownloadDetail(pending[i]));
+                if (dlUi->rowWidgets[i].barFill)
+                {
+                    float frac = pending[i].totalBytes > 0
+                                     ? (float)((double)pending[i].downloadedBytes /
+                                               (double)pending[i].totalBytes)
+                                     : 0.0f;
+                    if (frac < 0.0f) frac = 0.0f;
+                    if (frac > 1.0f) frac = 1.0f;
+                    dlUi->rowWidgets[i].barFill->setWidthPercentage(frac * 100.0f);
+                }
+            }
+            return;
+        }
+
+        dlUi->activeSig    = curActiveSig;
+        dlUi->completedSig = curCompletedSig;
+        dlUi->rowWidgets.clear();
+
+        storageLbl->setText(formatStorageBanner(downloads::queryStorage(APPDATA_DOWNLOADS)));
+        ui::safeClearViews(downloadsBox, addBtn);
+
+        if (!pending.empty())
+        {
+            auto* hdr = new brls::Label();
+            hdr->setText(tr("Active downloads"));
+            hdr->setFontSize(20.0f);
+            hdr->setTextColor(theme::text());
+            hdr->setMarginBottom(8.0f);
+            downloadsBox->addView(hdr);
+
+            for (const auto& t : pending)
+            {
+                auto* row = new brls::Box();
+                row->setAxis(brls::Axis::COLUMN);
+                row->setPadding(12.0f, 18.0f, 12.0f, 18.0f);
+                row->setMarginBottom(10.0f);
+                row->setCornerRadius(10.0f);
+                row->setBackgroundColor(theme::scrim(18));
+                row->setFocusable(true);
+                row->setHighlightCornerRadius(10.0f);
+
+                auto* titleLbl = new brls::Label();
+                titleLbl->setText(t.title);
+                titleLbl->setFontSize(19.0f);
+                titleLbl->setSingleLine(true);
+                row->addView(titleLbl);
+
+                auto* detLbl = new brls::Label();
+                detLbl->setText(formatDownloadDetail(t));
+                detLbl->setFontSize(15.0f);
+                detLbl->setTextColor(t.status == downloads::Status::Failed
+                                         ? theme::textWarn()
+                                         : theme::textDim());
+                detLbl->setSingleLine(true);
+                detLbl->setMarginTop(4.0f);
+                row->addView(detLbl);
+
+                auto* track = new brls::Box();
+                track->setHeight(5.0f);
+                track->setMarginTop(8.0f);
+                track->setCornerRadius(3.0f);
+                track->setBackgroundColor(theme::scrim(26));
+                auto* fill = new theme::AccentBox();
+                fill->setHeight(5.0f);
+                fill->setCornerRadius(3.0f);
+                float frac = t.totalBytes > 0
+                                 ? (float)((double)t.downloadedBytes / (double)t.totalBytes)
+                                 : 0.0f;
+                if (frac < 0.0f) frac = 0.0f;
+                if (frac > 1.0f) frac = 1.0f;
+                fill->setWidthPercentage(frac * 100.0f);
+                track->addView(fill);
+                row->addView(track);
+
+                std::string taskId = t.id;
+                std::string taskTitle = t.title;
+                downloads::Status st = t.status;
+                row->registerClickAction([taskId, st](brls::View*) {
+                    if (st == downloads::Status::Downloading || st == downloads::Status::Queued)
+                        downloads::pause(taskId);
+                    else
+                        downloads::resume(taskId);
+                    return true;
+                });
+                row->addGestureRecognizer(new brls::TapGestureRecognizer(row));
+                row->registerAction(
+                    tr("Cancel"), brls::BUTTON_Y,
+                    [taskId, taskTitle](brls::View*) {
+                        auto* d = new brls::Dialog(
+                            std::string(tr("Cancel and delete this download?")) + "\n\n" +
+                            taskTitle);
+                        d->addButton(tr("Keep"), []() {});
+                        d->addButton(tr("Delete"), [taskId]() {
+                            downloads::cancelAndRemove(taskId);
+                        });
+                        d->open();
+                        return true;
+                    },
+                    false, false, brls::SOUND_NONE);
+
+                downloadsBox->addView(row);
+                dlUi->rowWidgets.push_back({ t.id, detLbl, fill, 0.0f });
+            }
+        }
+
+        if (!videos.empty())
+        {
+            auto* hdr = new brls::Label();
+            hdr->setText(tr("Downloaded videos"));
+            hdr->setFontSize(20.0f);
+            hdr->setTextColor(theme::text());
+            hdr->setMarginTop(pending.empty() ? 0.0f : 10.0f);
+            hdr->setMarginBottom(8.0f);
+            downloadsBox->addView(hdr);
+
+            for (const auto& v : videos)
+            {
+                auto* row = new brls::Box();
+                row->setAxis(brls::Axis::ROW);
+                row->setAlignItems(brls::AlignItems::CENTER);
+                row->setPadding(12.0f, 18.0f, 12.0f, 18.0f);
+                row->setMarginBottom(10.0f);
+                row->setCornerRadius(10.0f);
+                row->setBackgroundColor(theme::scrim(18));
+                row->setFocusable(true);
+                row->setHighlightCornerRadius(10.0f);
+
+                auto* nameLbl = new brls::Label();
+                nameLbl->setText(v.name);
+                nameLbl->setFontSize(19.0f);
+                nameLbl->setGrow(1.0f);
+                nameLbl->setShrink(1.0f);
+                nameLbl->setSingleLine(true);
+                row->addView(nameLbl);
+
+                auto* szLbl = new brls::Label();
+                szLbl->setText(downloads::formatBytes(v.size));
+                szLbl->setFontSize(16.0f);
+                szLbl->setTextColor(theme::textDim());
+                szLbl->setMarginLeft(14.0f);
+                szLbl->setSingleLine(true);
+                row->addView(szLbl);
+
+                downloads::LocalVideo vc = v;
+                row->registerClickAction([vc](brls::View*) {
+                    WatchInfo w;
+                    w.displayTitle = vc.name;
+                    startPlaybackPrompt(vc.path, {}, vc.name, -1, w, "Local");
+                    return true;
+                });
+                row->addGestureRecognizer(new brls::TapGestureRecognizer(row));
+                row->registerAction(
+                    tr("Delete"), brls::BUTTON_Y,
+                    [vc](brls::View*) {
+                        auto* d = new brls::Dialog(
+                            std::string(tr("Delete this downloaded video from storage?")) +
+                            "\n\n" + vc.name);
+                        d->addButton(tr("Cancel"), []() {});
+                        d->addButton(tr("Delete"), [vc]() {
+                            downloads::deleteLocalVideo(vc.path);
+                        });
+                        d->open();
+                        return true;
+                    },
+                    false, false, brls::SOUND_NONE);
+
+                downloadsBox->addView(row);
+            }
+        }
+
+        if (!pending.empty() || !videos.empty())
+            downloadsBox->setMarginBottom(14.0f);
+        else
+            downloadsBox->setMarginBottom(0.0f);
+
+        ui::safeClearViews(emptyBox, addBtn);
+        if (pending.empty() && videos.empty() && !dlUi->hasTorrents)
+            emptyBox->addView(buildEmptyState());
+    };
+
+    addBtn->registerClickAction([torrentsBox, emptyBox, dlUi, widgets, alive, onStart, onEach](brls::View*) {
+        promptMagnetInput([torrentsBox, emptyBox, dlUi, widgets, alive, onStart, onEach](std::string magnet) {
             if (!*alive || magnet.empty()) return;
             TorrentEntry e;
             e.isMagnet     = true;
@@ -1292,8 +1626,10 @@ brls::View* buildLocalTab()
             e.sizeText     = "magnet";
             e.needsResolve = true;  // freshly added -> its files are not cached yet
             LocalRow w     = makeLocalRow(e);
-            registerRowDelete(list, w.view, e, widgets);
-            list->addView(w.view, 1);  // just under the Add button
+            registerRowDelete(torrentsBox, w.view, e, widgets);
+            torrentsBox->addView(w.view, 0);
+            dlUi->hasTorrents = true;
+            emptyBox->clearViews();
             brls::Application::giveFocus(w.view);
             if (e.needsResolve)
             {
@@ -1305,28 +1641,54 @@ brls::View* buildLocalTab()
         });
         return true;
     });
-    list->addView(addBtn);
 
-    if (items.empty())
-    {
-        list->addView(buildEmptyState());
-        return root;
-    }
+    (*rebuildDownloads)(true);
+    dlUi->seenGen = downloads::generation();
 
-    auto todo = std::make_shared<std::vector<std::string>>();
-    for (const auto& e : items)
+    // Poll download progress cleanly on the UI thread (1 Hz, skipped when another
+    // activity covers us so focus/views are never mutated under a dialog/player).
+    auto pollDownloads = std::make_shared<std::function<void()>>();
+    *pollDownloads = [root, alive, dlUi, rebuildDownloads, pollDownloads]() {
+        brls::delay(1000, [root, alive, dlUi, rebuildDownloads, pollDownloads]() {
+            if (!*alive) return;
+            if (ui::isOnTop(root))
+            {
+                uint32_t g = downloads::generation();
+                if (g != dlUi->seenGen)
+                {
+                    dlUi->seenGen = g;
+                    (*rebuildDownloads)(false);
+                }
+            }
+            (*pollDownloads)();
+        });
+    };
+    (*pollDownloads)();
+
+    if (!items.empty())
     {
-        LocalRow w = makeLocalRow(e);
-        registerRowDelete(list, w.view, e, widgets);
-        list->addView(w.view);
-        if (e.needsResolve)
+        auto* thdr = new brls::Label();
+        thdr->setText(tr("Torrents"));
+        thdr->setFontSize(20.0f);
+        thdr->setTextColor(theme::text());
+        thdr->setMarginBottom(8.0f);
+        torrentsBox->addView(thdr);
+
+        auto todo = std::make_shared<std::vector<std::string>>();
+        for (const auto& e : items)
         {
-            (*widgets)[magnetHash(e.path)] = { w.name, w.spinner, w.size };
-            todo->push_back(e.path);
+            LocalRow w = makeLocalRow(e);
+            registerRowDelete(torrentsBox, w.view, e, widgets);
+            torrentsBox->addView(w.view);
+            if (e.needsResolve)
+            {
+                (*widgets)[magnetHash(e.path)] = { w.name, w.spinner, w.size };
+                todo->push_back(e.path);
+            }
         }
+        if (!todo->empty())
+            resolveMagnetNames(alive, todo, 0, onStart, onEach);
     }
-    if (!todo->empty())
-        resolveMagnetNames(alive, todo, 0, onStart, onEach);
     return root;
 }
 
@@ -2281,6 +2643,7 @@ int main(int argc, char* argv[])
 
     config::load();
     http::applyProxy();
+    torrent_set_http_proxy(config::get().proxyUrl.c_str());
     history::load();
     library::load();
     // Now, while nothing can be playing: a file fetched for the result being
@@ -2356,6 +2719,7 @@ int main(int argc, char* argv[])
     // release is picked; the listen port lets firewalled seeders dial us. Its
     // own log (engine.log, async) follows the Log file option.
     engine_services_start(config::get().logging ? APPDATA_DIR "/engine.log" : nullptr);
+    downloads::init();
 
 #ifdef __SWITCH__
     // Space Grotesk has no Cyrillic: in Russian the whole UI uses the system
@@ -2473,6 +2837,10 @@ int main(int argc, char* argv[])
     // out of it, so the file cannot be replaced until the app is done with it.
     // The new version is picked up on the next launch.
     update::applyPending();
+
+    // Stop any background download cleanly (flushing its .part file) before
+    // tearing down curl, workers, and the torrent engine.
+    downloads::shutdown();
 
     // The network pool's threads, joined before main() returns (see
     // workers.hpp): a request still running past it would crash on the Switch.

@@ -57,17 +57,17 @@ $cc -O2 -g -Wall \
     -o "$out/test_stream" \
     -lpthread -lcurl
 
+extra_sock=""
+case "$($cc -dumpmachine 2>/dev/null || true)" in
+    *mingw*) extra_sock="-lws2_32" ;;
+esac
+
 $cc -O1 -g -Wall \
     -Iengine \
     engine/httpsrc.c \
     pctest/test_httpsrc.c \
     -o "$out/test_httpsrc" \
-    -lpthread -lcurl
-
-extra_sock=""
-case "$($cc -dumpmachine 2>/dev/null || true)" in
-    *mingw*) extra_sock="-lws2_32" ;;
-esac
+    -lpthread -lcurl $extra_sock
 
 $cc -O1 -g -Wall \
     -Iengine \
@@ -138,6 +138,13 @@ ${CXX:-g++} -O1 -g -Wall -std=c++17 \
     pctest/test_online.cpp \
     -o "$out/test_online"
 
+${CXX:-g++} -O1 -g -Wall -std=c++17 \
+    -DDOWNLOADS_TEST_ONLY -Iapp \
+    app/downloads.cpp \
+    app/json.cpp \
+    pctest/test_downloads.cpp \
+    -o "$out/test_downloads"
+
 "$out/test_suite"
 echo
 # Streaming: head/tail = mpv's probe (container header, then the index at the
@@ -178,3 +185,5 @@ echo
 "$out/test_sync"
 echo
 "$out/test_online"
+echo
+"$out/test_downloads"

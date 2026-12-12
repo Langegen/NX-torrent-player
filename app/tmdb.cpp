@@ -345,7 +345,16 @@ bool parseDetails(const std::string& body, content::Kind kind,
         out.item.runtimeMin = (int)json::integer(top, "runtime", 0);
     else
     {
-        out.item.seasonCount = (int)json::integer(top, "number_of_seasons", 0);
+        out.item.seasonCount  = (int)json::integer(top, "number_of_seasons", 0);
+        out.item.seriesStatus = json::str(top, "status");
+        std::string nextEp    = json::object(body, "next_episode_to_air");
+        if (!nextEp.empty())
+        {
+            out.item.nextEpSeason  = (int)json::integer(nextEp, "season_number", 0);
+            out.item.nextEpNumber  = (int)json::integer(nextEp, "episode_number", 0);
+            out.item.nextEpAirDate = json::str(nextEp, "air_date");
+            out.item.nextEpName    = json::str(nextEp, "name");
+        }
         // "episode_run_time": [45] -- the first figure, when TMDB has one.
         size_t k = body.find("\"episode_run_time\"");
         if (k != std::string::npos)
@@ -776,9 +785,10 @@ bool fetchCached(const Settings& s, const std::string& url, long ttlSec,
     return false;
 }
 
-constexpr long kListTtl    = 6 * 3600;       // rows change daily at most
-constexpr long kDetailsTtl = 3 * 24 * 3600;  // a new season shows up eventually
-constexpr long kSearchTtl  = 3600;
+constexpr long kListTtl          = 6 * 3600;       // rows change daily at most
+constexpr long kDetailsTtl       = 3 * 24 * 3600;  // movies rarely change
+constexpr long kSeriesDetailsTtl = 6 * 3600;       // ongoing series air dates stay fresh
+constexpr long kSearchTtl        = 3600;
 
 void fetchList(const std::string& path,
                std::vector<std::pair<std::string, std::string>> params, int kind,
@@ -909,9 +919,10 @@ void fetchDetailsAsync(content::Kind kind, int id,
     workers::run([s, url, kind, done]() {
         DetailsResult r;
         std::string body;
+        long ttl = (kind == content::Kind::Series) ? kSeriesDetailsTtl : kDetailsTtl;
         if (s.apiKey.empty())
             r.error = "no TMDB key";
-        else if (fetchCached(s, url, kDetailsTtl, body, r.error))
+        else if (fetchCached(s, url, ttl, body, r.error))
         {
             r.ok = parseDetails(body, kind, s.imageBase, r.details);
             if (!r.ok) r.error = "unexpected answer from TMDB";
@@ -981,7 +992,7 @@ void fetchSeasonAsync(int tvId, int season, std::function<void(SeasonResult)> do
         std::string body;
         if (s.apiKey.empty())
             r.error = "no TMDB key";
-        else if (fetchCached(s, url, kDetailsTtl, body, r.error))
+        else if (fetchCached(s, url, kSeriesDetailsTtl, body, r.error))
         {
             r.episodes = parseSeason(body, s.imageBase);
             r.ok       = true;

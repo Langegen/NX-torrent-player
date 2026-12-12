@@ -20,14 +20,14 @@ extern "C" {
 typedef struct {
     int64_t length;
     int64_t offset;   // absolute start within the whole-torrent byte stream
-    char path[256];
+    char path[768];
 } torrent_file;
 
 typedef struct {
     char *buf;          // raw .torrent file contents (nodes point into it)
     be_node *root;
     uint8_t info_hash[20];
-    char name[256];
+    char name[512];
     int64_t total_len;
     int64_t piece_len;
     int64_t piece_count;
@@ -159,6 +159,9 @@ void torrent_unload(torrent_meta *t);
 // Optional debug logger; if set, torrent_announce reports each tracker's result
 // and timing through it. Pass NULL to disable.
 void torrent_set_log(void (*fn)(const char *msg));
+
+// Optional HTTP/SOCKS proxy URL for HTTP(S) tracker announces ("" or NULL = direct).
+void torrent_set_http_proxy(const char *proxy);
 
 // Announce to all trackers in parallel, merging unique peers into `peers`.
 // Returns the peer count, or -1 on failure. Blocks until every tracker answers

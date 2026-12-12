@@ -6,17 +6,32 @@
 // chunking logic is ours.
 
 #include <pthread.h>
-#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET test_sock_t;
+#define TEST_BAD_SOCK INVALID_SOCKET
+#define test_close closesocket
+#define TEST_SHUT_WR SD_SEND
+#define TEST_SHUT_RDWR SD_BOTH
+#else
+#include <signal.h>
 #include <strings.h>
 #include <unistd.h>
-
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+typedef int test_sock_t;
+#define TEST_BAD_SOCK (-1)
+#define test_close close
+#define TEST_SHUT_WR SHUT_WR
+#define TEST_SHUT_RDWR SHUT_RDWR
+#endif
 
 #include <curl/curl.h>
 
@@ -40,7 +55,7 @@ static uint8_t byte_at(int64_t i) { return (uint8_t)((i * 31) ^ (i >> 9)); }
 //---------------------------------------------------------------------------
 
 typedef struct {
-    int fd;
+    test_sock_t fd;
     uint16_t port;
     pthread_t thread;
     bool ranges;          // honour Range (206) or always send the whole file
@@ -50,10 +65,10 @@ typedef struct {
     volatile int redirects_served;
 } server;
 
-static int send_all(int fd, const void *b, size_t n) {
+static int send_all(test_sock_t fd, const void *b, size_t n) {
     const char *p = b;
     while (n) {
-        ssize_t r = send(fd, p, n, 0);
+        int r = (int)send(fd, p, (int)n, 0);
         if (r <= 0) return -1;
         p += r;
         n -= (size_t)r;
@@ -61,11 +76,11 @@ static int send_all(int fd, const void *b, size_t n) {
     return 0;
 }
 
-static void serve(server *sv, int fd) {
+static void serve(server *sv, test_sock_t fd) {
     char req[4096];
     size_t len = 0;
     while (len < sizeof(req) - 1) {
-        ssize_t r = recv(fd, req + len, sizeof(req) - 1 - len, 0);
+        int r = (int)recv(fd, req + len, (int)(sizeof(req) - 1 - len), 0);
         if (r <= 0) return;
         len += (size_t)r;
         req[len] = 0;
@@ -120,11 +135,11 @@ static void serve(server *sv, int fd) {
 static void *server_main(void *arg) {
     server *sv = arg;
     for (;;) {
-        int c = accept(sv->fd, NULL, NULL);
-        if (c < 0) return NULL;
+        test_sock_t c = accept(sv->fd, NULL, NULL);
+        if (c == TEST_BAD_SOCK) return NULL;
         serve(sv, c);
-        shutdown(c, SHUT_WR);
-        close(c);
+        shutdown(c, TEST_SHUT_WR);
+        test_close(c);
     }
 }
 
@@ -132,7 +147,7 @@ static void server_start(server *sv, bool ranges) {
     memset(sv, 0, sizeof(*sv));
     sv->ranges = ranges;
     sv->fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(sv->fd >= 0);
+    CHECK(sv->fd != TEST_BAD_SOCK);
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -145,8 +160,8 @@ static void server_start(server *sv, bool ranges) {
 }
 
 static void server_stop(server *sv) {
-    shutdown(sv->fd, SHUT_RDWR);
-    close(sv->fd);
+    shutdown(sv->fd, TEST_SHUT_RDWR);
+    test_close(sv->fd);
     pthread_join(sv->thread, NULL);
 }
 
@@ -220,15 +235,35 @@ static void test_seek(void) {
 }
 
 static void test_no_ranges(void) {
-    printf("[3/6] A server without Range support is refused with a reason...\n");
+    printf("[3/6] A server without Range support streams sequentially (HTTP 200)...\n");
     server sv;
     server_start(&sv, false);
     char url[128], err[160] = {0};
     url_of(url, sizeof(url), &sv, "/file");
     httpsrc *s = httpsrc_open(url, err, sizeof(err));
-    printf("      err='%s'\n", err);
-    CHECK(s == NULL);
-    CHECK(strstr(err, "range") != NULL);
+    CHECK(s != NULL);
+    CHECK(httpsrc_size(s) == FILE_SIZE);
+    CHECK(!httpsrc_seekable(s));
+    // Rewind within the initial probe chunk works (FFmpeg container probe).
+    CHECK(httpsrc_can_seek(s, 0));
+    uint8_t probe[4096];
+    CHECK(httpsrc_read(s, 0, probe, sizeof(probe)) == sizeof(probe));
+    CHECK(matches(probe, 0, sizeof(probe)));
+
+    // Sequential read of the whole 10 MiB file matches every byte.
+    uint8_t *buf = malloc(100000);
+    int64_t pos = 0;
+    while (pos < FILE_SIZE) {
+        int64_t n = httpsrc_read(s, pos, buf, 99991);
+        CHECK(n > 0);
+        CHECK(matches(buf, pos, n));
+        pos += n;
+    }
+    CHECK(httpsrc_read(s, pos, buf, 10) == 0);
+    // Random seek outside buffer was not allowed once streaming started.
+    CHECK(!httpsrc_can_seek(s, 0));
+    free(buf);
+    httpsrc_close(s);
     server_stop(&sv);
     printf("      PASSED\n");
 }
@@ -293,9 +328,14 @@ static void test_cancel(void) {
 }
 
 int main(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#else
     // The mock server writes to sockets the client already closed (a
     // cancelled or short read): EPIPE, not a dead test.
     signal(SIGPIPE, SIG_IGN);
+#endif
     printf("=========================================\n");
     printf(" NX TORRENT PLAYER: HTTP SOURCE TESTS    \n");
     printf("=========================================\n\n");

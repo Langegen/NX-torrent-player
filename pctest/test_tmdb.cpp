@@ -427,6 +427,47 @@ static void test_renderability()
     std::printf("      PASSED\n");
 }
 
+static void test_episode_air_dates()
+{
+    std::printf("[9/9] Episode air dates, next_episode_to_air, localized formatting...\n");
+    const char* kReturningTv = R"J({
+      "id": 99999,
+      "name": "Тестовый сериал",
+      "status": "Returning Series",
+      "number_of_seasons": 2,
+      "next_episode_to_air": {
+        "season_number": 2,
+        "episode_number": 5,
+        "air_date": "2026-12-19",
+        "name": "Финал полусезона"
+      },
+      "seasons": [
+        {"season_number": 1, "episode_count": 8, "air_date": "2024-05-01", "name": "Сезон 1"},
+        {"season_number": 2, "episode_count": 8, "air_date": "2026-11-21", "name": "Сезон 2"}
+      ]
+    })J";
+    content::Details d;
+    CHECK(tmdb::parseDetails(kReturningTv, content::Kind::Series, IMG, d));
+    CHECK(d.item.seriesStatus == "Returning Series");
+    CHECK(d.item.nextEpSeason == 2 && d.item.nextEpNumber == 5);
+    CHECK(d.item.nextEpAirDate == "2026-12-19");
+    CHECK(d.item.nextEpName == "Финал полусезона");
+
+    CHECK(content::formatAirDate("2026-12-19", "ru") == "19 дек 2026");
+    CHECK(content::formatAirDate("2026-05-03", "ru") == "3 мая 2026");
+    CHECK(content::formatAirDate("2026-12-19", "en") == "Dec 19, 2026");
+    CHECK(content::formatAirDate("2026-12-19", "fr") == "19 déc. 2026");
+    CHECK(content::formatAirDate("2026-12-19T20:00:00.000Z", "ru") == "19 дек 2026");
+    CHECK(content::formatAirDate("2024", "ru") == "2024");
+    CHECK(content::formatAirDate("", "ru").empty());
+
+    CHECK(content::isFutureAirDate("2026-12-19", 20261212) == true);
+    CHECK(content::isFutureAirDate("2026-12-12", 20261212) == false);
+    CHECK(content::isFutureAirDate("2026-12-11", 20261212) == false);
+    CHECK(content::isFutureAirDate("bad", 20261212) == false);
+    std::printf("      PASSED\n");
+}
+
 int main()
 {
     std::printf("=========================================\n");
@@ -441,6 +482,7 @@ int main()
     test_errors();
     test_queries();
     test_renderability();
+    test_episode_air_dates();
     std::printf("\nALL TESTS PASSED\n");
     return 0;
 }

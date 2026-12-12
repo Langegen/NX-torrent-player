@@ -952,6 +952,66 @@ const Pair kRu[] = {
       "У этого .js-скрипта нет серверного API Lampac/BWA (чисто браузерные плагины вроде online_mod.js не поддерживаются). Используйте Lampac/BWA URL (например app.bwa.ad/online.js) или NX Online Plugin." },
     { "Interface size", "Размер интерфейса" },
     { " is available on GitHub.", " доступна на GitHub." },
+
+    // ---- metadata fetch progress & errors ----------------------------------
+    { "Searching peers...", "Поиск пиров..." },
+    { "connected", "подкл." },
+    { "Loading file list...", "Загрузка списка файлов..." },
+    { "peer rejected metadata", "пир отклонил запрос метаданных" },
+    { "metadata size mismatch", "несовпадение размера метаданных" },
+    { "unexpected empty HTTP response", "неожиданный пустой ответ HTTP" },
+    { "non-sequential read on non-range HTTP stream", "перемотка не поддерживается сервером" },
+    { "h", "ч" },
+    { "m", "м" },
+    { "s", "с" },
+
+    // ---- volume leveling ---------------------------------------------------
+    { "Volume leveling", "Выравнивание громкости" },
+    { "Strong", "Сильное" },
+    { "Smooths sudden volume jumps between quiet dialogue and loud action "
+      "scenes. Works in both handheld and docked modes, and can also be "
+      "switched inside the player.",
+      "Сглаживает резкие перепады громкости между тихими диалогами и громкими "
+      "экшен-сценами. Работает и в портативе, и в доке; также переключается "
+      "прямо в плеере." },
+
+    // ---- episode air dates -------------------------------------------------
+    { "Next: ", "Следующая: " },
+    { "Upcoming", "Скоро" },
+    { "Airs ", "Выйдет " },
+    { "min", "мин" },
+
+    // ---- downloads & local playback ----------------------------------------
+    { "Opening file...", "Открытие файла..." },
+    { "Download", "Скачать" },
+    { "Download video", "Скачать видео" },
+    { "Save .torrent to Local", "Сохранить .torrent в Локальные" },
+    { "Pick a file to download", "Выберите файл для скачивания" },
+    { "Added to downloads", "Добавлено в загрузки" },
+    { "Active downloads", "Активные загрузки" },
+    { "Downloaded videos", "Скачанные видео" },
+    { "Downloading", "Скачивание" },
+    { "Queued", "В очереди" },
+    { "Paused", "На паузе" },
+    { "Download failed", "Ошибка загрузки" },
+    { "Storage: ", "Память: " },
+    { "free", "свободно" },
+    { "max 4 GB per file", "макс. 4 ГБ на файл" },
+    { "Cancel and delete this download?", "Отменить и удалить эту загрузку?" },
+    { "Keep", "Оставить" },
+    { "Delete this downloaded video from storage?", "Удалить это скачанное видео из памяти?" },
+    { "File exceeds the 4 GB FAT32 limit. Format the SD card "
+      "as exFAT to download files larger than 4 GB.",
+      "Файл превышает лимит FAT32 (4 ГБ). Для скачивания файлов больше 4 ГБ "
+      "отформатируйте SD-карту в exFAT." },
+    { "Not enough free space on storage", "Недостаточно свободного места на накопителе" },
+    { "Write error on storage", "Ошибка записи на накопитель" },
+    { "Could not open destination file", "Не удалось создать файл для записи" },
+    { "Could not finalize downloaded file", "Не удалось завершить сохранение файла" },
+    { "Could not open torrent", "Не удалось открыть торрент" },
+    { "Torrent file size is unknown", "Неизвестный размер файла в торренте" },
+    { "Torrent download interrupted", "Загрузка торрента прервана" },
+    { "No downloadable stream URL found.", "Не найдена ссылка для скачивания." },
 };
 
 const size_t kRuCount = sizeof(kRu) / sizeof(kRu[0]);

@@ -150,6 +150,12 @@ std::string fmtTime(double s);
 // .torrent file, which is still a torrent).
 bool isDirectUrl(const std::string& source);
 
+// True for a local video file path on storage (e.g. a downloaded .mkv/.mp4/.ts).
+bool isLocalMediaPath(const std::string& source);
+
+// Shared ref-counted sleep/idle-dim inhibitor (UI thread only).
+void playerKeepAwake(int delta);
+
 // Draws mpv's current frame under the nanovg frame being built (which it
 // flushes first and reopens after). For any view that shows mpv: the player,
 // the picture calibration screen.
@@ -517,11 +523,11 @@ class MpvView : public brls::Box
     // read just before it collapses looks healthy); the trend is the evidence.
     void logStats();
 
-    // Whether mpv currently has the loudness-boost filter on its chain. The
-    // boost is handheld-only and the console can be docked mid-film, so this
-    // tracks what was pushed to mpv to keep pumpEvents from re-setting "af"
-    // every frame.
-    bool boostApplied = false;
+    // Volume leveling mode currently pushed to mpv ("af"): 0 = off,
+    // 1 = standard, 2 = strong. Tracks changes made in Options or the player
+    // panel so pumpEvents only updates mpv on transitions.
+    int levelingApplied = -1;
+    bool hlsAudioAttached = false;
 
     // The picture settings mpv has now (picture::sync): handheld they are the
     // user's, docked all zero -- the TV's job.
@@ -539,7 +545,8 @@ class MpvView : public brls::Box
     // TorrServer link), not a torrent: there is no engine, tfs stays null and
     // mpv reads the URL -- https through our nxhttps:// stream (stream.c),
     // since this FFmpeg has no https of its own.
-    bool direct = false;
+    bool direct    = false;
+    bool localFile = false;
     std::string playUrl;         // what mpv opens when direct
     // A torrent handed to TorrServer (Options -> Network): resolved to the
     // server's HTTP stream in startEngine, then played as direct. History

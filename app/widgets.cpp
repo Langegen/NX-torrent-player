@@ -152,11 +152,12 @@ brls::Image* fillImage(float w, float h)
     return img;
 }
 
-// A dark band across the bottom of a card with the title on it, so the title
-// reads over any artwork.
-brls::Box* titleBand(const std::string& title, float w, float h, float fontSize)
+// A dark band across the bottom of a card with the title (and optional
+// secondary subtitle) on it, so text reads cleanly over any artwork.
+brls::Box* titleBand(const std::string& title, float w, float h, float fontSize,
+                     const std::string& subtitle = "")
 {
-    auto* band = new ShadeBox(false, nvgRGBA(0, 0, 0, 0), nvgRGBA(0, 0, 0, 215), 0.7f);
+    auto* band = new ShadeBox(false, nvgRGBA(0, 0, 0, 0), nvgRGBA(0, 0, 0, 220), 0.7f);
     band->setWidth(w);
     band->setHeight(h);
     band->setCornerRadius(kRadius);
@@ -165,7 +166,7 @@ brls::Box* titleBand(const std::string& title, float w, float h, float fontSize)
     band->setPositionLeft(0.0f);
     band->setAxis(brls::Axis::COLUMN);
     band->setJustifyContent(brls::JustifyContent::FLEX_END);
-    band->setPadding(0.0f, 12.0f, 12.0f, 12.0f);
+    band->setPadding(0.0f, 12.0f, subtitle.empty() ? 12.0f : 9.0f, 12.0f);
 
     auto* name = new brls::Label();
     name->setText(title);
@@ -174,6 +175,18 @@ brls::Box* titleBand(const std::string& title, float w, float h, float fontSize)
     name->setSingleLine(true);
     name->setWidth(w - 24.0f);
     band->addView(name);
+
+    if (!subtitle.empty())
+    {
+        auto* sub = new brls::Label();
+        sub->setText(subtitle);
+        sub->setFontSize(fontSize > 15.0f ? fontSize - 3.0f : 12.0f);
+        sub->setTextColor(nvgRGBA(255, 255, 255, 190));
+        sub->setSingleLine(true);
+        sub->setWidth(w - 24.0f);
+        sub->setMarginTop(2.0f);
+        band->addView(sub);
+    }
     return band;
 }
 } // namespace
@@ -615,7 +628,9 @@ brls::Box* personCard(const std::string& name, const std::string& role,
 brls::Box* wideCard(const std::string& title, const std::string& artId,
                     const std::string& artUrl, const std::string& localPath,
                     double progress, std::shared_ptr<bool> alive,
-                    std::function<void()> onClick, float w)
+                    std::function<void()> onClick, float w,
+                    const std::string& subtitle,
+                    const std::string& badge)
 {
     const float h = w * 9.0f / 16.0f;
     auto* card = new brls::Box();
@@ -629,7 +644,26 @@ brls::Box* wideCard(const std::string& title, const std::string& artId,
     auto* img = fillImage(w, h);
     attachArt(img, artId, artUrl, alive, false, localPath);
     card->addView(img);
-    card->addView(titleBand(title, w, h * 0.55f, w < 280.0f ? 16.0f : 18.0f));
+    card->addView(titleBand(title, w, h * (subtitle.empty() ? 0.55f : 0.64f),
+                            w < 280.0f ? 16.0f : 18.0f, subtitle));
+
+    if (!badge.empty())
+    {
+        auto* b = new brls::Box();
+        b->setPositionType(brls::PositionType::ABSOLUTE);
+        b->setPositionTop(8.0f);
+        b->setPositionRight(8.0f);
+        b->setCornerRadius(5.0f);
+        b->setBackgroundColor(nvgRGBA(38, 118, 210, 215));
+        b->setPadding(4.0f, 8.0f, 3.0f, 8.0f);
+        auto* t = new brls::Label();
+        t->setText(badge);
+        t->setFontSize(12.0f);
+        t->setTextColor(nvgRGBA(255, 255, 255, 245));
+        t->setSingleLine(true);
+        b->addView(t);
+        card->addView(b);
+    }
 
     if (progress >= 0.0)
     {

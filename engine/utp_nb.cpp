@@ -11,6 +11,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <switch.h>
+
 #include "utp.h"
 
 #define SESS_MAX 128
@@ -33,6 +35,7 @@ struct utp_nb_sess {
 static int    g_udp = -1;
 static int    g_inited = 0;
 static utp_nb_sess g_sess[SESS_MAX];
+static Mutex  g_utp_mtx;
 
 static size_t rb_free(utp_nb_sess *c) { return RBUF_SIZE - c->rcount; }
 static size_t wb_free(utp_nb_sess *c) { return WBUF_SIZE - c->wcount; }
@@ -164,6 +167,7 @@ static void cb_on_incoming(void *u, UTPSocket *s) {
 
 int utp_nb_init(void) {
     if (g_inited) return 0;
+    mutexInit(&g_utp_mtx);
 
     g_udp = socket(AF_INET, SOCK_DGRAM, 0);
     if (g_udp < 0) {
@@ -191,6 +195,7 @@ int utp_nb_init(void) {
 
 void utp_nb_exit(void) {
     if (!g_inited) return;
+    mutexLock(&g_utp_mtx);
     for (int i = 0; i < SESS_MAX; i++) {
         // A session already closed by utp_nb_close() keeps its sock until
         // libutp destroys it (cb_on_state DESTROYING); closing it a second
@@ -206,12 +211,15 @@ void utp_nb_exit(void) {
     if (g_udp >= 0) close(g_udp);
     g_udp = -1;
     g_inited = 0;
+    mutexUnlock(&g_utp_mtx);
 }
 
 int utp_nb_fd(void) { return g_inited ? g_udp : -1; }
 
 void utp_nb_service(void) {
     if (!g_inited || g_udp < 0) return;
+    mutexLock(&g_utp_mtx);
+    if (!g_inited || g_udp < 0) { mutexUnlock(&g_utp_mtx); return; }
 
     uint8_t buf[4096];
     for (;;) {
@@ -236,10 +244,13 @@ void utp_nb_service(void) {
                           buf, (size_t)n, (struct sockaddr *)&from, fromlen);
     }
     UTP_CheckTimeouts();
+    mutexUnlock(&g_utp_mtx);
 }
 
 utp_nb_sess *utp_nb_connect(uint32_t ip_net, uint16_t port_host) {
     if (!g_inited) { fprintf(stderr, "[utp_nb] connect: not inited\n"); return NULL; }
+    mutexLock(&g_utp_mtx);
+    if (!g_inited) { mutexUnlock(&g_utp_mtx); return NULL; }
     utp_nb_sess *c = find_free_sess();
     if (!c) {
         int inuse = 0, zombies = 0;
@@ -247,6 +258,7 @@ utp_nb_sess *utp_nb_connect(uint32_t ip_net, uint16_t port_host) {
             if (g_sess[i].in_use) inuse++;
             else if (g_sess[i].refs > 0) zombies++;
         }
+        mutexUnlock(&g_utp_mtx);
         fprintf(stderr, "[utp_nb] connect: no free sess (in_use=%d zombies=%d)\n",
                 inuse, zombies);
         return NULL;
@@ -258,6 +270,7 @@ utp_nb_sess *utp_nb_connect(uint32_t ip_net, uint16_t port_host) {
         fprintf(stderr, "[utp_nb] connect: malloc failed\n");
         free(c->rbuf); free(c->wbuf);
         c->rbuf = NULL; c->wbuf = NULL;
+        mutexUnlock(&g_utp_mtx);
         return NULL;
     }
 
@@ -272,6 +285,7 @@ utp_nb_sess *utp_nb_connect(uint32_t ip_net, uint16_t port_host) {
         fprintf(stderr, "[utp_nb] connect: UTP_Create failed\n");
         free(c->rbuf); free(c->wbuf);
         c->rbuf = NULL; c->wbuf = NULL;
+        mutexUnlock(&g_utp_mtx);
         return NULL;
     }
 
@@ -283,30 +297,41 @@ utp_nb_sess *utp_nb_connect(uint32_t ip_net, uint16_t port_host) {
     c->refs = 2;
 
     UTP_Connect(sock);
+    mutexUnlock(&g_utp_mtx);
     return c;
 }
 
 void utp_nb_close(utp_nb_sess *c) {
-    if (!c || !c->in_use) return;
+    if (!c || !g_inited) return;
+    mutexLock(&g_utp_mtx);
+    if (!c->in_use) { mutexUnlock(&g_utp_mtx); return; }
     c->in_use = false;
     c->closing = true;
     if (c->sock) {
         UTP_Close(c->sock);
     }
     decref(c);
+    mutexUnlock(&g_utp_mtx);
 }
 
 int utp_nb_read(utp_nb_sess *c, void *buf, int len) {
-    if (!c || !c->in_use) return -1;
+    if (!c || !g_inited) return -1;
+    mutexLock(&g_utp_mtx);
+    if (!c->in_use) { mutexUnlock(&g_utp_mtx); return -1; }
     if (c->state == ST_ERROR) {
+        mutexUnlock(&g_utp_mtx);
         fprintf(stderr, "[utp_nb] read: ST_ERROR\n");
         return -1;
     }
     if (c->rcount == 0) {
-        if (c->state == ST_EOF) { fprintf(stderr, "[utp_nb] read: ST_EOF\n"); return -1; }
-        return 0;
+        int rc = (c->state == ST_EOF) ? -1 : 0;
+        mutexUnlock(&g_utp_mtx);
+        if (rc < 0) fprintf(stderr, "[utp_nb] read: ST_EOF\n");
+        return rc;
     }
-    return (int)rb_pop(c, (uint8_t *)buf, (size_t)len);
+    int n = (int)rb_pop(c, (uint8_t *)buf, (size_t)len);
+    mutexUnlock(&g_utp_mtx);
+    return n;
 }
 
 // Queues as much of buf as the write buffer holds and returns the count
@@ -314,20 +339,29 @@ int utp_nb_read(utp_nb_sess *c, void *buf, int len) {
 // write when it did not fit, and the caller treated that as a dead session:
 // every uTP peer we uploaded to got closed.
 int utp_nb_write(utp_nb_sess *c, const void *buf, int len) {
-    if (!c || !c->in_use) return -1;
-    if (c->state == ST_ERROR || c->state == ST_EOF) return -1;
-    if (len <= 0) return 0;
+    if (!c || !g_inited) return -1;
+    mutexLock(&g_utp_mtx);
+    if (!c->in_use || c->state == ST_ERROR || c->state == ST_EOF) {
+        mutexUnlock(&g_utp_mtx);
+        return -1;
+    }
+    if (len <= 0) { mutexUnlock(&g_utp_mtx); return 0; }
     size_t n = (size_t)len;
     size_t room = wb_free(c);
     if (n > room) n = room;
-    if (n == 0) return 0;
+    if (n == 0) { mutexUnlock(&g_utp_mtx); return 0; }
     wb_push(c, (const uint8_t *)buf, n);
     if (c->sock && c->state == ST_CONNECTED) UTP_Write(c->sock, n);
+    mutexUnlock(&g_utp_mtx);
     return (int)n;
 }
 
 int utp_nb_state(const utp_nb_sess *c) {
-    if (!c || !c->in_use) return -1;
-    if (c->state == ST_ERROR || c->state == ST_EOF) return -1;
-    return c->state == ST_CONNECTED ? 1 : 0;
+    if (!c || !g_inited) return -1;
+    mutexLock(&g_utp_mtx);
+    int st;
+    if (!c->in_use || c->state == ST_ERROR || c->state == ST_EOF) st = -1;
+    else st = (c->state == ST_CONNECTED) ? 1 : 0;
+    mutexUnlock(&g_utp_mtx);
+    return st;
 }

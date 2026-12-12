@@ -217,12 +217,15 @@ brls::Box* personCard(const std::string& name, const std::string& role,
                       std::shared_ptr<bool> alive,
                       std::function<void()> onClick, float w = 120.0f);
 
-// A wide 16:9 card: image, title on a dark band, and a progress bar along the
-// bottom edge when `progress` is in 0..1 (Continue watching, episodes).
+// A wide 16:9 card: image, title (plus optional subtitle, e.g. episode air
+// date) on a dark band, optional top-right badge (e.g. "Upcoming"), and a
+// progress bar along the bottom edge when `progress` is in 0..1.
 brls::Box* wideCard(const std::string& title, const std::string& artId,
                     const std::string& artUrl, const std::string& localPath,
                     double progress, std::shared_ptr<bool> alive,
-                    std::function<void()> onClick, float w = 320.0f);
+                    std::function<void()> onClick, float w = 320.0f,
+                    const std::string& subtitle = "",
+                    const std::string& badge = "");
 
 // The tile at the end of a row that opens its whole collection: a poster's
 // size, the label centred on the plain card fill.

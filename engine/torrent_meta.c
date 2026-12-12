@@ -54,6 +54,16 @@ static void (*s_log_fn)(const char *) = NULL;
 
 void torrent_set_log(void (*fn)(const char *)) { s_log_fn = fn; }
 
+static char s_http_proxy[256] = {0};
+
+void torrent_set_http_proxy(const char *proxy) {
+    if (!proxy || !proxy[0]) {
+        s_http_proxy[0] = '\0';
+        return;
+    }
+    snprintf(s_http_proxy, sizeof(s_http_proxy), "%s", proxy);
+}
+
 static void tlog(const char *fmt, ...) {
     if (!s_log_fn) return;
     char buf[256];
@@ -217,7 +227,8 @@ static int meta_cache_load(const uint8_t info_hash[20],
 // dict. Shared by .torrent loading and magnet metadata. piece_hashes points
 // into the node's backing buffer, which must stay alive (t->buf / t->root).
 static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t errlen) {
-    be_node *name = be_dict_get(info, "name");
+    be_node *name = be_dict_get(info, "name.utf-8");
+    if (!name || name->type != BE_STR) name = be_dict_get(info, "name");
     if (name && name->type == BE_STR) {
         size_t n = name->str.len < sizeof(t->name) - 1 ? name->str.len : sizeof(t->name) - 1;
         memcpy(t->name, name->str.ptr, n);
@@ -298,6 +309,16 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
                 return -1;
             }
 
+            // BEP 47 padding files occupy byte offsets in the piece stream but
+            // are not real user files: advance off/total_len without adding them.
+            be_node *attr = be_dict_get(files->list.items[i], "attr");
+            if (attr && attr->type == BE_STR &&
+                memchr(attr->str.ptr, 'p', attr->str.len) != NULL) {
+                off += flen->i;
+                t->total_len += flen->i;
+                continue;
+            }
+
             if (t->file_count >= t->file_capacity) {
                 int new_cap = t->file_capacity * 2;
                 if (new_cap > MAX_TORRENT_FILES) new_cap = MAX_TORRENT_FILES;
@@ -314,8 +335,10 @@ static int parse_info_fields(torrent_meta *t, be_node *info, char *err, size_t e
             off += flen->i;
             t->total_len += flen->i;
 
-            // Join the path components with '/'.
-            be_node *plist = be_dict_get(files->list.items[i], "path");
+            // Join the path components with '/'. Prefer UTF-8 variant if present.
+            be_node *plist = be_dict_get(files->list.items[i], "path.utf-8");
+            if (!plist || plist->type != BE_LIST)
+                plist = be_dict_get(files->list.items[i], "path");
             size_t used = 0;
             tf->path[0] = '\0';
             if (plist && plist->type == BE_LIST) {
@@ -530,6 +553,15 @@ typedef struct {
     const uint8_t *info_hash;
     const uint8_t *peer_id;
     torrent_meta *stub;     // info_hash + trackers, for the announce rounds
+
+    // Shared BEP 9 piece assembly across all workers so a peer disconnecting
+    // partway through a large season-pack metadata never discards progress.
+    int64_t sh_size;
+    int sh_npieces;
+    int sh_received;
+    int sh_cursor;
+    uint8_t *sh_buf;
+    uint8_t *sh_got;
 } meta_pipe;
 
 static void pipe_add_peers(void *ctx, const peer_addr *peers, int n) {
@@ -538,6 +570,93 @@ static void pipe_add_peers(void *ctx, const peer_addr *peers, int n) {
     merge_peers(mp->peers, &mp->n, META_POOL_MAX, peers, n);
     torrent_meta_peers_total = mp->n;
     mutexUnlock(&mp->lock);
+}
+
+static int pipe_on_meta_size(void *ctx, int64_t meta_size, int npieces) {
+    meta_pipe *mp = ctx;
+    int rc = 0;
+    mutexLock(&mp->lock);
+    if (mp->sh_size == 0) {
+        mp->sh_buf = malloc((size_t)meta_size);
+        mp->sh_got = calloc((size_t)npieces, 1);
+        if (!mp->sh_buf || !mp->sh_got) {
+            free(mp->sh_buf); free(mp->sh_got);
+            mp->sh_buf = NULL; mp->sh_got = NULL;
+            rc = -1;
+        } else {
+            mp->sh_size = meta_size;
+            mp->sh_npieces = npieces;
+            mp->sh_received = 0;
+            mp->sh_cursor = 0;
+        }
+    } else if (mp->sh_size != meta_size || mp->sh_npieces != npieces) {
+        rc = -1;
+    }
+    mutexUnlock(&mp->lock);
+    return rc;
+}
+
+static int pipe_pick_pieces(void *ctx, const uint8_t *in_flight, int npieces,
+                            int *out_indices, int max_out) {
+    meta_pipe *mp = ctx;
+    int cnt = 0;
+    mutexLock(&mp->lock);
+    if (mp->sh_got && mp->sh_npieces == npieces && mp->sh_received < npieces) {
+        int start = mp->sh_cursor % npieces;
+        for (int off = 0; off < npieces && cnt < max_out; off++) {
+            int idx = (start + off) % npieces;
+            if (!mp->sh_got[idx] && !in_flight[idx]) {
+                out_indices[cnt++] = idx;
+                mp->sh_cursor = (idx + 1) % npieces;
+            }
+        }
+    }
+    mutexUnlock(&mp->lock);
+    return cnt;
+}
+
+static int pipe_store_piece(void *ctx, int idx, const uint8_t *data, size_t len,
+                            bool *all_done) {
+    meta_pipe *mp = ctx;
+    *all_done = false;
+    mutexLock(&mp->lock);
+    if (mp->sh_buf && mp->sh_got && idx >= 0 && idx < mp->sh_npieces) {
+        if (!mp->sh_got[idx]) {
+            memcpy(mp->sh_buf + (int64_t)idx * 16384LL, data, len);
+            mp->sh_got[idx] = 1;
+            mp->sh_received++;
+        }
+        if (mp->sh_received >= mp->sh_npieces) *all_done = true;
+    }
+    mutexUnlock(&mp->lock);
+    return 0;
+}
+
+static int pipe_finish(void *ctx, const uint8_t info_hash[20],
+                       uint8_t **out, size_t *out_len) {
+    meta_pipe *mp = ctx;
+    mutexLock(&mp->lock);
+    if (!mp->sh_buf || mp->sh_received < mp->sh_npieces) {
+        mutexUnlock(&mp->lock);
+        return -1;
+    }
+    uint8_t hash[20];
+    mbedtls_sha1(mp->sh_buf, (size_t)mp->sh_size, hash);
+    if (memcmp(hash, info_hash, 20) != 0) {
+        // A peer sent corrupt data: reset shared state so healthy peers refill it.
+        memset(mp->sh_got, 0, (size_t)mp->sh_npieces);
+        mp->sh_received = 0;
+        mp->sh_cursor = 0;
+        mutexUnlock(&mp->lock);
+        return -1;
+    }
+    *out = mp->sh_buf;
+    *out_len = (size_t)mp->sh_size;
+    mp->sh_buf = NULL;
+    free(mp->sh_got);
+    mp->sh_got = NULL;
+    mutexUnlock(&mp->lock);
+    return 0;
 }
 
 static void pipe_producer_done(meta_pipe *mp) {
@@ -571,6 +690,13 @@ static void pipe_dht_main(void *arg) {
 
 static void pipe_worker(void *arg) {
     meta_pipe *mp = arg;
+    static const meta_fetch_hooks hooks = {
+        .on_pex       = pipe_add_peers,
+        .on_meta_size = pipe_on_meta_size,
+        .pick_pieces  = pipe_pick_pieces,
+        .store_piece  = pipe_store_piece,
+        .finish       = pipe_finish,
+    };
     while (!mp->stop) {
         peer_addr pa;
         bool have = false, producing;
@@ -594,8 +720,8 @@ static void pipe_worker(void *arg) {
         char e[128];
         // &mp->stop: the deadline, a cancel or another worker's success end
         // this fetch too, not just the next one.
-        if (peer_fetch_metadata(pa, mp->info_hash, mp->peer_id, &md, &len,
-                                &mp->stop, e, sizeof(e)) != 0) {
+        if (peer_fetch_metadata_ex(pa, mp->info_hash, mp->peer_id, &md, &len,
+                                   &hooks, mp, &mp->stop, e, sizeof(e)) != 0) {
             // A peer that answered the SYN but did not yield the metadata is
             // reachable -- worth separating from the dead majority so the panel
             // can say "peers connect but refuse" vs "nothing is reachable".
@@ -842,6 +968,8 @@ int torrent_load_magnet_peers_cancel(torrent_meta *t, const char *magnet_uri,
         free(stub.trackers[i]);
 
     if (!metadata) {
+        free(mp->sh_buf);
+        free(mp->sh_got);
         free(mp);
         magnet_free(&m);
         torrent_meta_state = META_FAIL;
@@ -864,6 +992,8 @@ int torrent_load_magnet_peers_cancel(torrent_meta *t, const char *magnet_uri,
         memcpy(out, mp->peers, (size_t)c * sizeof(out[0]));
         *out_n = c;
     }
+    free(mp->sh_buf);
+    free(mp->sh_got);
     free(mp);
 
     int rc = torrent_load_from_metadata(t, metadata, meta_len, m.info_hash,
@@ -1099,9 +1229,11 @@ static int announce_http(const char *tracker, const char *hash_enc,
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);  // bound announce/close time
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L);  // bound announce/close time
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (s_http_proxy[0])
+        curl_easy_setopt(curl, CURLOPT_PROXY, s_http_proxy);
     // Poll `cancel` during the transfer so teardown aborts within ~1s instead
     // of blocking the announce join for the full timeout above.
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
@@ -1115,7 +1247,7 @@ static int announce_http(const char *tracker, const char *hash_enc,
     // would drop working trackers to protect nothing.
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchTorrent/0.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "qBittorrent/4.6.7");
     CURLcode rc = curl_easy_perform(curl);
     if (rc == CURLE_COULDNT_CONNECT && (!cancel || !*cancel)) {
         // Retry once after 50ms backoff in case of transient socket pool congestion
@@ -1302,7 +1434,7 @@ static void announce_thread(void *arg) {
 
     j->secs = (double)(armGetSystemTick() - t0) / freq;
 
-    tracker_record_result(j->tracker, j->count > 0, freq);
+    tracker_record_result(j->tracker, j->count >= 0, freq);
 
     // Hand the peers over immediately so callers don't wait for slow trackers.
     if (j->count > 0 && j->cb) j->cb(j->cb_ctx, j->peers, j->count);
@@ -1421,6 +1553,8 @@ int torrent_announce_cb(const torrent_meta *t, torrent_peer_cb cb, void *ctx,
         if (j->count > 0) {
             answered++;
             tlog("tracker %.1fs (%d) %.60s", j->secs, j->count, j->tracker);
+        } else if (j->count == 0) {
+            tlog("tracker %.1fs (0) %.60s", j->secs, j->tracker);
         } else if (!j->skip) {
             tlog("tracker %.1fs (failed: %s) %.60s", j->secs,
                  j->terr[0] ? j->terr : "timeout", j->tracker);

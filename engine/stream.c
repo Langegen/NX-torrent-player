@@ -96,14 +96,15 @@ static int64_t http_seek_cb(void *cookie, int64_t offset) {
         h->pos = r;
         return r;
     }
-    if (offset < 0 || offset > httpsrc_size(h->src)) return MPV_ERROR_GENERIC;
+    if (!httpsrc_can_seek(h->src, offset)) return MPV_ERROR_UNSUPPORTED;
     h->pos = offset;  // the data is fetched by the next read
     return offset;
 }
 
 static int64_t http_size_cb(void *cookie) {
     http_ctx *h = cookie;
-    return h->hls ? hlssrc_size(h->hls) : httpsrc_size(h->src);
+    int64_t sz = h->hls ? hlssrc_size(h->hls) : httpsrc_size(h->src);
+    return sz > 0 ? sz : MPV_ERROR_UNSUPPORTED;
 }
 
 static void http_close_cb(void *cookie) {
@@ -143,7 +144,50 @@ static char *map_custom_url(const char *uri) {
     return url;
 }
 
+#define STREAM_MAX_HLS_AUDIO 16
+static hlssrc_audio_track s_hls_audio[STREAM_MAX_HLS_AUDIO];
+static volatile int s_hls_audio_count = 0;
+
+void stream_hls_audio_clear(void) {
+    __atomic_store_n(&s_hls_audio_count, 0, __ATOMIC_RELEASE);
+}
+
+int stream_hls_audio_count(void) {
+    return __atomic_load_n(&s_hls_audio_count, __ATOMIC_ACQUIRE);
+}
+
+bool stream_hls_audio_get(int index, char *url_out, size_t url_cap,
+                          char *title_out, size_t title_cap,
+                          char *lang_out, size_t lang_cap) {
+    int n = stream_hls_audio_count();
+    if (index < 0 || index >= n) return false;
+    const hlssrc_audio_track *t = &s_hls_audio[index];
+    if (url_out && url_cap) {
+        if (strncmp(t->url, "https://", 8) == 0)
+            snprintf(url_out, url_cap, "nxhls://%s", t->url + 8);
+        else if (strncmp(t->url, "http://", 7) == 0)
+            snprintf(url_out, url_cap, "nxhlshttp://%s", t->url + 7);
+        else
+            snprintf(url_out, url_cap, "%s", t->url);
+    }
+    if (title_out && title_cap) snprintf(title_out, title_cap, "%s", t->name);
+    if (lang_out && lang_cap) snprintf(lang_out, lang_cap, "%s", t->lang);
+    return true;
+}
+
+static void publish_hls_audio(const hlssrc *hls) {
+    int cnt = hlssrc_audio_count(hls);
+    if (cnt <= 0) return;
+    if (cnt > STREAM_MAX_HLS_AUDIO) cnt = STREAM_MAX_HLS_AUDIO;
+    for (int i = 0; i < cnt; i++) {
+        const hlssrc_audio_track *t = hlssrc_audio_get(hls, i);
+        if (t) s_hls_audio[i] = *t;
+    }
+    __atomic_store_n(&s_hls_audio_count, cnt, __ATOMIC_RELEASE);
+}
+
 static int finish_http_open(mpv_stream_cb_info *info, httpsrc *src, hlssrc *hls) {
+    if (hls) publish_hls_audio(hls);
     http_ctx *h = calloc(1, sizeof(*h));
     if (!h) {
         if (hls) hlssrc_close(hls);

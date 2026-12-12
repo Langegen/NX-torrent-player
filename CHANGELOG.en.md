@@ -6,6 +6,32 @@ The text under a version heading is the GitHub release description, which the
 app also shows in About → View changelog. So a section holds plain text and
 lists only, no headings or emphasis.
 
+## 1.5 — 12 December 2026
+
+Download movies and shows to SD card (exFAT and FAT32 with size validation), constant volume leveling, TV episode air dates, plus major improvements to torrent metadata reliability, HTTP/HLS streaming compatibility, and Switch audio stability.
+
+SD Card Downloads & Local Playback
+- Added video downloads to storage from torrents (via TorrServer or the built-in engine in RAM-stream mode), direct HTTP(S) links (with Range resume), and online HLS VOD streams.
+- Automatic storage and filesystem detection on Switch SD cards: unlimited file sizes on exFAT, strict 4 GB limit check on FAT32 with a clear warning, and a 64 MB free-space safety check.
+- Added storage banner, live Active downloads section (progress, speed, ETA, pause/resume/cancel), and Downloaded videos section (direct offline playback and deletion) in the Local tab.
+- Added Download actions via Y in Sources, Jackett, and Online views (and X on local torrents); active downloads automatically pause while playing a video and resume on exit.
+
+Volume Leveling & Audio Stability
+- Added Volume leveling (dynaudnorm) with three modes — Off, Standard, and Strong — smoothing sudden jumps between quiet dialogue and loud action scenes.
+- Works in both handheld and docked modes and can be toggled live inside the player (X -> Audio) as well as in Options -> Playback.
+- Increased Switch mpv audio buffering (`audio-buffer=0.5`, `audio-stream-silence=yes`) to prevent intermittent audio stuttering mid-movie.
+
+Torrent & Online (HTTP / HLS) Reliability
+- Overhauled BEP 9 metadata fetching on large/busy swarms: drains large BITFIELD messages (up to 16 MB) and HAVE bursts, pipelines ut_metadata requests, shares piece assembly across workers, adds MSE/PE retry, thread-safe µTP fallback, ut_pex peer discovery, HTTP tracker proxy support, zero-peer UDP tracker fix, long UTF-8 paths, and BEP 47 padding file skipping.
+- Uses TorrServer directly for file lists when configured and shows live peer/tracker progress in the loading dialog.
+- Added an in-process zero-loopback HLS VOD reader on Switch (`hlssrc`) with extensionless HLS detection, fake PNG/GIF/JPEG header stripping on MPEG-TS segments, AV1 deprioritization, and `#EXT-X-MEDIA:TYPE=AUDIO` external audio track support.
+- Added sequential playback for plain HTTP 200 streams without Range support and automatic unranged retry on 400/403/405/416/501 responses.
+
+Episode Air Dates, Translations & Fixes
+- Added localized episode air dates, Upcoming badges for future episodes, Next episode chip (`Next: SxEy · date`), and season years on series cards, with a 6-hour series cache TTL.
+- Completed and verified translations across English, Russian, and French (including units, online plugins, downloads, and settings).
+- Fixed online episode UAF crashes, Switch exit freezes, and Android 11 APK installation compatibility.
+
 ## 1.4 — 27 November 2026
 
 Torrent-free online streaming via plugins (Lampa/Lampac/BWA and NX Online Plugin v1), a built-in on-screen keyboard, major Switch UI responsiveness improvements, plus finalized cloud sync (WebDAV and Google Drive) and universal Android / Android TV builds.

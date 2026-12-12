@@ -11,9 +11,11 @@
 #include <vector>
 
 #include "browse.hpp"   // ListActivity, Row, naturalCompare, pickerNames
+#include "downloads.hpp"
 #include "i18n.hpp"
 #include "release.hpp"  // matchEpisode
 #include "sources.hpp"  // episodeHint
+#include "torrserver.hpp"
 #include "workers.hpp"
 
 extern "C" {
@@ -86,9 +88,13 @@ class LoadingBox : public brls::Box
 struct Job
 {
     PlayHint hint;
-    brls::Dialog* loading = nullptr;
-    LoadingBox* box       = nullptr;
+    brls::Dialog* loading  = nullptr;
+    LoadingBox* box        = nullptr;
+    brls::Label* statusLbl = nullptr;
     std::shared_ptr<bool> cancelled;
+    std::shared_ptr<bool> done;
+    bool usingTorrServer = false;
+    bool downloadMode    = false;
 };
 
 void errorDialog(const std::string& msg)
@@ -98,11 +104,53 @@ void errorDialog(const std::string& msg)
     d->open();
 }
 
+void pumpJobStatus(const std::shared_ptr<Job>& job)
+{
+    brls::delay(250, [job]() {
+        if (*job->cancelled || *job->done || !job->statusLbl) return;
+        std::string txt;
+        if (job->usingTorrServer)
+        {
+            txt = std::string(tr("Preparing torrent...")) + " (TorrServer)";
+        }
+        else
+        {
+            int st    = torrent_meta_state;
+            int total = torrent_meta_peers_total;
+            int tried = torrent_meta_peers_tried;
+            int conn  = torrent_meta_connected;
+            if (st == META_ANNOUNCE && total == 0)
+            {
+                txt = tr("Searching peers...");
+            }
+            else if (total > 0)
+            {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf), "%s (%d/%d, %s: %d)",
+                              tr("Fetching metadata..."), tried, total,
+                              tr("connected"), conn);
+                txt = buf;
+            }
+            else if (st == META_BUILD)
+            {
+                txt = tr("Loading file list...");
+            }
+            else
+            {
+                txt = tr("Preparing torrent...");
+            }
+        }
+        job->statusLbl->setText(txt);
+        pumpJobStatus(job);
+    });
+}
+
 std::shared_ptr<Job> openJob(const PlayHint& hint)
 {
     auto job       = std::make_shared<Job>();
     job->hint      = hint;
     job->cancelled = std::make_shared<bool>(false);
+    job->done      = std::make_shared<bool>(false);
 
     job->box = new LoadingBox(job->cancelled);
     job->box->setAxis(brls::Axis::COLUMN);
@@ -114,6 +162,7 @@ std::shared_ptr<Job> openJob(const PlayHint& hint)
     lbl->setText(tr("Preparing torrent..."));
     lbl->setFontSize(20.0f);
     lbl->setMarginTop(20.0f);
+    job->statusLbl = lbl;
     job->box->addView(lbl);
 
     job->loading = new brls::Dialog(job->box);
@@ -128,6 +177,8 @@ std::shared_ptr<Job> openJob(const PlayHint& hint)
 // screen can be pushed).
 void finish(const std::shared_ptr<Job>& job, std::function<void()> then)
 {
+    *job->done          = true;
+    job->statusLbl      = nullptr;
     job->box->cancelled = nullptr;  // closing is not cancelling
     job->loading->close(std::move(then));
 }
@@ -140,8 +191,26 @@ void start(const PlayHint& h, const std::string& source, const VideoFileInfo& v)
                         h.sourceType);
 }
 
-void playWithVideos(const PlayHint& h, const std::string& source,
-                    const std::vector<VideoFileInfo>& vids)
+void enqueueVideoDownload(const PlayHint& h, const std::string& source, const VideoFileInfo& v)
+{
+    downloads::Request req;
+    req.kind          = downloads::SourceKind::Torrent;
+    req.title         = !v.name.empty() ? v.name : h.title;
+    req.source        = source;
+    req.fileIndex     = v.index;
+    req.suggestedName = !v.path.empty() ? v.path : v.name;
+    req.expectedSize  = v.length;
+    std::string err;
+    if (!downloads::enqueue(req, err))
+    {
+        errorDialog(err);
+        return;
+    }
+    brls::Application::notify(tr("Added to downloads"));
+}
+
+void actWithVideos(const PlayHint& h, const std::string& source,
+                   const std::vector<VideoFileInfo>& vids, bool downloadMode)
 {
     if (vids.empty())
     {
@@ -150,7 +219,8 @@ void playWithVideos(const PlayHint& h, const std::string& source,
     }
     if (vids.size() == 1)
     {
-        start(h, source, vids[0]);
+        if (downloadMode) enqueueVideoDownload(h, source, vids[0]);
+        else start(h, source, vids[0]);
         return;
     }
     // A season pack opened for one episode: find its file.
@@ -163,7 +233,8 @@ void playWithVideos(const PlayHint& h, const std::string& source,
         {
             brls::Logger::info("[play] episode S{}E{} -> file {}", h.season, h.episode,
                                vids[i].index);
-            start(h, source, vids[i]);
+            if (downloadMode) enqueueVideoDownload(h, source, vids[i]);
+            else start(h, source, vids[i]);
             return;
         }
     }
@@ -178,16 +249,18 @@ void playWithVideos(const PlayHint& h, const std::string& source,
     }
     PlayHint hint = h;
     brls::Application::pushActivity(new ListActivity(
-        h.title, tr("Pick a file"), rows, [hint, source, vids](int i) {
+        h.title, downloadMode ? tr("Pick a file to download") : tr("Pick a file"), rows,
+        [hint, source, vids, downloadMode](int i) {
+            if (downloadMode)
+            {
+                enqueueVideoDownload(hint, source, vids[i]);
+                return;
+            }
             // A file picked by hand: its own name is the better title.
             PlayHint picked = hint;
             if (hint.episode <= 0) picked.title = vids[i].name;
             // This list stays under the player: the next episode closes it too.
             picked.watch.nextPop = hint.watch.nextPop + 1;
-            // A catalog show's pack opened for the whole season ("Torrents"
-            // on the card): which episode this is, from the file's name, so
-            // its progress is that episode's and the next one follows --
-            // instead of the show's progress as if it were a film.
             const content::Item& show = hint.watch.content;
             int s = 0, e = 0;
             if (show.tmdbId > 0 && show.isSeries() && hint.episode <= 0 &&
@@ -205,34 +278,71 @@ void playWithVideos(const PlayHint& h, const std::string& source,
 
 void resolveMagnet(const std::shared_ptr<Job>& job, const std::string& magnet)
 {
-    workers::run([job, magnet]() {
-        torrent_meta* m = (torrent_meta*)std::calloc(1, sizeof(torrent_meta));
-        char err[128] = { 0 };
-        int rc = -1;
+    std::string tsBase = torrserver::base();
+    job->usingTorrServer = !tsBase.empty();
+    pumpJobStatus(job);
+
+    workers::run([job, magnet, tsBase]() {
         std::vector<VideoFileInfo> vids;
-        if (m)
+        int rc = -1;
+        char err[128] = { 0 };
+
+        // When TorrServer is configured, let it resolve the file list directly
+        // so Switch NAT/peer limits never block opening a magnet.
+        if (!tsBase.empty() && !*job->cancelled)
         {
-            // The first half of a magnet's start: its file list. The metadata
-            // and the peers found here are cached by info-hash, so the player
-            // opening it next starts from them instead of the network.
-            auto t0 = std::chrono::steady_clock::now();
-            // Cancel (B on the loading box, or its destruction on exit)
-            // stops the fetch instead of letting it run to its deadline.
-            rc = torrent_load_magnet_cancel(
-                m, magnet.c_str(), (const volatile bool*)job->cancelled.get(), err,
-                sizeof(err));
-            brls::Logger::info(
-                "[startup] magnet resolved in {} ms ({})",
-                (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - t0)
-                    .count(),
-                rc == 0 ? "ok" : err);
-            if (rc == 0)
+            auto tsFiles = torrserver::listFiles(tsBase, magnet);
+            if (!tsFiles.empty())
             {
-                vids = videosOf(m);
-                torrent_unload(m);
+                std::vector<VideoFile> all;
+                all.reserve(tsFiles.size());
+                for (const auto& f : tsFiles)
+                {
+                    VideoFile v;
+                    v.index  = f.index;
+                    v.path   = f.path;
+                    v.length = f.length;
+                    all.push_back(std::move(v));
+                }
+                vids = videoFilesOf(all);
+                rc   = 0;
+                brls::Logger::info("[startup] magnet file list resolved via TorrServer ({} video(s))",
+                                   vids.size());
             }
-            std::free(m);
+            else if (!*job->cancelled)
+            {
+                brls::Logger::warning("[startup] TorrServer listFiles empty; falling back to local BEP 9");
+                job->usingTorrServer = false;
+            }
+        }
+
+        if (rc != 0 && !*job->cancelled)
+        {
+            torrent_meta* m = (torrent_meta*)std::calloc(1, sizeof(torrent_meta));
+            if (m)
+            {
+                // The first half of a magnet's start: its file list. The metadata
+                // and the peers found here are cached by info-hash, so the player
+                // opening it next starts from them instead of the network.
+                auto t0 = std::chrono::steady_clock::now();
+                // Cancel (B on the loading box, or its destruction on exit)
+                // stops the fetch instead of letting it run to its deadline.
+                rc = torrent_load_magnet_cancel(
+                    m, magnet.c_str(), (const volatile bool*)job->cancelled.get(), err,
+                    sizeof(err));
+                brls::Logger::info(
+                    "[startup] magnet resolved in {} ms ({})",
+                    (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count(),
+                    rc == 0 ? "ok" : err);
+                if (rc == 0)
+                {
+                    vids = videosOf(m);
+                    torrent_unload(m);
+                }
+                std::free(m);
+            }
         }
         std::string e = err;
         brls::sync([job, magnet, vids, rc, e]() {
@@ -245,7 +355,7 @@ void resolveMagnet(const std::shared_ptr<Job>& job, const std::string& magnet)
                                 std::string(tr(e.c_str())));
                     return;
                 }
-                playWithVideos(job->hint, magnet, vids);
+                actWithVideos(job->hint, magnet, vids, job->downloadMode);
             });
         });
     });
@@ -277,12 +387,7 @@ std::vector<VideoFile> videoFilesOf(const std::vector<VideoFile>& files)
     return out;
 }
 
-void playMagnet(const std::string& magnet, const PlayHint& hint)
-{
-    resolveMagnet(openJob(hint), magnet);
-}
-
-void playJackettItem(const jackett::Item& item, const PlayHint& hint)
+void runJackettItem(const jackett::Item& item, const PlayHint& hint, bool downloadMode)
 {
     std::string link   = item.link;
     std::string magnet = (!link.empty() && link.rfind("magnet:", 0) == 0) ? link
@@ -297,7 +402,8 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
 
     PlayHint h = hint;
     if (h.title.empty()) h.title = item.title;
-    auto job = openJob(h);
+    auto job          = openJob(h);
+    job->downloadMode = downloadMode;
     if (!isHttp)
     {
         resolveMagnet(job, magnet);
@@ -307,8 +413,6 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
     // One file per link: history entries resume from this path later, so it
     // must not be overwritten by the next result played.
     std::string tempPath = jackett::cachedTorrentPath(link);
-    // Played before: the file is already here (and history or Continue may
-    // point at it). No refetch -- which also works with Jackett offline.
     {
         auto vids = parseTorrentVideos(tempPath);
         if (!vids.empty())
@@ -317,7 +421,7 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
             brls::sync([job, tempPath, vids]() {
                 if (*job->cancelled) return;
                 finish(job, [job, tempPath, vids]() {
-                    playWithVideos(job->hint, tempPath, vids);
+                    actWithVideos(job->hint, tempPath, vids, job->downloadMode);
                 });
             });
             return;
@@ -327,8 +431,6 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
                                                       bool ok, const std::string& err,
                                                       const std::string& redirected) {
         if (*job->cancelled) return;
-        // The indexer pointed at a magnet instead of a file (common for public
-        // trackers): resolve that, it is the same torrent.
         if (ok && !redirected.empty())
         {
             resolveMagnet(job, redirected);
@@ -340,12 +442,11 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
             if (!vids.empty())
             {
                 finish(job, [job, tempPath, vids]() {
-                    playWithVideos(job->hint, tempPath, vids);
+                    actWithVideos(job->hint, tempPath, vids, job->downloadMode);
                 });
                 return;
             }
         }
-        // The .torrent failed or held no video: the magnet, if there is one.
         if (!magnet.empty())
         {
             resolveMagnet(job, magnet);
@@ -356,4 +457,32 @@ void playJackettItem(const jackett::Item& item, const PlayHint& hint)
                            : tr("Could not download torrent: ") + err);
         });
     });
+}
+
+void playMagnet(const std::string& magnet, const PlayHint& hint)
+{
+    resolveMagnet(openJob(hint), magnet);
+}
+
+void playJackettItem(const jackett::Item& item, const PlayHint& hint)
+{
+    runJackettItem(item, hint, false);
+}
+
+void downloadMagnet(const std::string& magnet, const PlayHint& hint)
+{
+    auto job          = openJob(hint);
+    job->downloadMode = true;
+    resolveMagnet(job, magnet);
+}
+
+void downloadJackettItem(const jackett::Item& item, const PlayHint& hint)
+{
+    runJackettItem(item, hint, true);
+}
+
+void downloadTorrentFile(const std::string& path, const PlayHint& hint)
+{
+    auto vids = parseTorrentVideos(path);
+    actWithVideos(hint, path, vids, true);
 }

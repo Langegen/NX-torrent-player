@@ -172,6 +172,19 @@ bool bf_has_piece(const uint8_t *bf, size_t bf_len, int64_t index);
 int peer_send(peer_conn *p, uint8_t id, const void *payload, uint32_t plen);
 int peer_recv(peer_conn *p, uint8_t *payload, uint32_t bufcap, uint32_t *plen);
 
+// Optional hooks for multi-worker BEP 9 metadata fetch (shared piece assembly
+// across workers + ut_pex peer injection). Any field may be NULL.
+typedef struct {
+    void (*on_pex)(void *ctx, const peer_addr *peers, int n);
+    int  (*on_meta_size)(void *ctx, int64_t meta_size, int npieces);
+    int  (*pick_pieces)(void *ctx, const uint8_t *in_flight, int npieces,
+                        int *out_indices, int max_out);
+    int  (*store_piece)(void *ctx, int idx, const uint8_t *data, size_t len,
+                        bool *all_done);
+    int  (*finish)(void *ctx, const uint8_t info_hash[20],
+                   uint8_t **out, size_t *out_len);
+} meta_fetch_hooks;
+
 // Connect to a peer and download the torrent metadata (the info dict) via the
 // extension protocol (BEP 10) + ut_metadata (BEP 9), given only the info hash.
 // On success returns 0 and sets *out to a malloc'd buffer of *out_len bytes
@@ -183,5 +196,10 @@ int peer_recv(peer_conn *p, uint8_t *payload, uint32_t bufcap, uint32_t *plen);
 int peer_fetch_metadata(peer_addr addr, const uint8_t info_hash[20],
                         const uint8_t peer_id[20], uint8_t **out, size_t *out_len,
                         const volatile bool *stop, char *err, size_t errlen);
+
+int peer_fetch_metadata_ex(peer_addr addr, const uint8_t info_hash[20],
+                           const uint8_t peer_id[20], uint8_t **out, size_t *out_len,
+                           const meta_fetch_hooks *hooks, void *hook_ctx,
+                           const volatile bool *stop, char *err, size_t errlen);
 
 #endif

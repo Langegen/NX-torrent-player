@@ -58,8 +58,15 @@ httpsrc *httpsrc_open_ex(const char *url, const volatile bool *abort,
 // Adds `n` bytes to the shared httpsrc_bytes_total() counter (used by hlssrc).
 void httpsrc_add_bytes(int64_t n);
 
-// Total size in bytes.
+// Total size in bytes, or -1 if unknown (unbounded HTTP 200 stream).
 int64_t httpsrc_size(const httpsrc *s);
+
+// True if random-access seeking is supported (HTTP 206 or whole file buffered).
+bool httpsrc_seekable(const httpsrc *s);
+
+// True if seeking to `offset` is currently possible (covers initial probe rewind
+// back to 0 on sequential HTTP 200 streams before streaming past the probe chunk).
+bool httpsrc_can_seek(const httpsrc *s, int64_t offset);
 
 // Reads up to `n` bytes at `pos`. Returns the count (>0), 0 at end of file, or
 // -1 on error or after httpsrc_cancel.
