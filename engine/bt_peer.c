@@ -206,96 +206,484 @@ bool peer_has_piece(const peer_conn *p, int64_t index) {
 // Metadata download (BEP 10 extension protocol + BEP 9 ut_metadata)
 //---------------------------------------------------------------------------
 
-// Sends an extended message: <len><20><ext_sub_id><payload>.
-static int send_ext(peer_conn *p, uint8_t sub_id, const char *bencode, size_t blen) {
-    uint8_t msg[128];
-    if (blen + 1 > sizeof(msg)) return -1;
-    msg[0] = sub_id;
-    memcpy(msg + 1, bencode, blen);
-    return send_msg(p, MSG_EXTENDED, msg, (uint32_t)(blen + 1));
+// Maximum non-extended BT message (e.g. BITFIELD on a huge 4K/season torrent)
+// that we drain/skip instead of dropping the peer.
+#define META_MAX_SKIP_LEN (16U * 1024U * 1024U)
+// Largest extended message payload we buffer (16 KiB piece + bencode header
+// or a verbose extended handshake).
+#define META_EXT_BUF_CAP  (META_PIECE_LEN + 8192)
+// Pipelined ut_metadata requests in flight per peer (keeps libtorrent/qBit
+// metadata queues happy without stalling on RTT).
+#define META_PIPELINE_WIN 6
+// Caps concurrent µTP fallback sessions during metadata fetch (~1.25 MiB each).
+#define META_UTP_MAX_CONCURRENT 2
+
+static volatile int s_meta_utp_active = 0;
+
+typedef struct {
+    int sock;                  // TCP socket, or -1 when using µTP
+    utp_nb_sess *utp;          // non-blocking µTP session, or NULL when TCP
+    bool mse_active;           // stream encryption live after MSE_DONE
+    mse_peer mse;
+    uint8_t pre_buf[2048];     // decrypted leftover bytes after MSE_DONE
+    size_t pre_off;
+    size_t pre_len;
+    const volatile bool *stop;
+    uint64_t deadline;
+} meta_io;
+
+static bool meta_io_expired(const meta_io *io) {
+    if (io->stop && *io->stop) return true;
+    return io->deadline && armGetSystemTick() > io->deadline;
 }
 
-int peer_fetch_metadata(peer_addr addr, const uint8_t info_hash[20],
-                        const uint8_t peer_id[20], uint8_t **out, size_t *out_len,
-                        const volatile bool *stop, char *err, size_t errlen) {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-        char e[128];
-        snprintf(e, sizeof(e), "socket() failed errno=%d", errno);
-        set_err(err, errlen, e);
-        return -1;
+static void meta_io_close(meta_io *io) {
+    if (io->utp) {
+        utp_nb_close(io->utp);
+        io->utp = NULL;
+        __atomic_fetch_sub(&s_meta_utp_active, 1, __ATOMIC_RELAXED);
     }
+    if (io->sock >= 0) {
+        close(io->sock);
+        io->sock = -1;
+    }
+    io->mse_active = false;
+    io->pre_off = io->pre_len = 0;
+}
+
+// Raw transport read (before MSE decryption). Returns bytes read (>0), 0 on
+// clean timeout (timeout_ms), or -1 on error/EOF/expired.
+static int meta_raw_recv(meta_io *io, uint8_t *buf, size_t len, int timeout_ms) {
+    if (meta_io_expired(io)) return -1;
+    if (io->utp) {
+        u64 freq = armGetSystemTickFreq();
+        u64 end = armGetSystemTick() + (u64)timeout_ms * freq / 1000ULL;
+        for (;;) {
+            if (meta_io_expired(io)) return -1;
+            utp_nb_service();
+            int n = utp_nb_read(io->utp, buf, (int)len);
+            if (n > 0) return n;
+            if (n < 0) return -1;
+            if (armGetSystemTick() >= end) return 0;
+            int ufd = utp_nb_fd();
+            if (ufd >= 0) {
+                struct pollfd pfd = { .fd = ufd, .events = POLLIN, .revents = 0 };
+                poll(&pfd, 1, 25);
+            } else {
+                svcSleepThread(20000000ULL);
+            }
+        }
+    } else {
+        struct pollfd pfd = { .fd = io->sock, .events = POLLIN, .revents = 0 };
+        int waited = 0;
+        while (waited < timeout_ms) {
+            if (meta_io_expired(io)) return -1;
+            int step = timeout_ms - waited;
+            if (step > 250) step = 250;
+            int pr = poll(&pfd, 1, step);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pr > 0) {
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                    ssize_t n = recv(io->sock, buf, len, 0);
+                    return n > 0 ? (int)n : -1;
+                }
+                ssize_t n = recv(io->sock, buf, len, 0);
+                if (n == 0) return -1;
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                        return 0;
+                    return -1;
+                }
+                return (int)n;
+            }
+            waited += step;
+        }
+        return 0;
+    }
+}
+
+// Raw transport write (before MSE encryption). Returns 0 on ok, -1 on error.
+static int meta_raw_send(meta_io *io, const void *buf, size_t len) {
+    const uint8_t *b = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        if (meta_io_expired(io)) return -1;
+        if (io->utp) {
+            utp_nb_service();
+            int n = utp_nb_write(io->utp, b + sent, (int)(len - sent));
+            if (n < 0) return -1;
+            if (n == 0) {
+                svcSleepThread(15000000ULL);
+                continue;
+            }
+            sent += (size_t)n;
+            utp_nb_service();
+        } else {
+            ssize_t n = send(io->sock, b + sent, len - sent, 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                return -1;
+            }
+            sent += (size_t)n;
+        }
+    }
+    return 0;
+}
+
+// Read exactly `len` decrypted bytes. Returns 0 on ok, -2 on clean timeout
+// before any byte arrived, -1 on error/EOF/expired.
+static int meta_read_exact(meta_io *io, void *buf, size_t len, int timeout_ms) {
+    uint8_t *b = (uint8_t *)buf;
+    size_t got = 0;
+    if (io->pre_off < io->pre_len) {
+        size_t avail = io->pre_len - io->pre_off;
+        size_t take = avail < len ? avail : len;
+        memcpy(b, io->pre_buf + io->pre_off, take);
+        io->pre_off += take;
+        got += take;
+    }
+    while (got < len) {
+        int n = meta_raw_recv(io, b + got, len - got, timeout_ms);
+        if (n < 0) return -1;
+        if (n == 0) return got == 0 ? -2 : -1;
+        if (io->mse_active) mse_peer_decrypt(&io->mse, b + got, (size_t)n);
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int meta_write_all(meta_io *io, const void *buf, size_t len) {
+    if (!io->mse_active || !io->mse.rc4_selected)
+        return meta_raw_send(io, buf, len);
+    uint8_t tmp[512];
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+        mse_rc4_crypt(&io->mse.send_rc4, p + off, tmp, chunk);
+        if (meta_raw_send(io, tmp, chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int meta_send_ext(meta_io *io, uint8_t sub_id, const char *bencode, size_t blen) {
+    uint8_t msg[256];
+    if (blen + 6 > sizeof(msg)) return -1;
+    uint32_t len_be = htonl((uint32_t)(2 + blen));
+    memcpy(msg, &len_be, 4);
+    msg[4] = MSG_EXTENDED;
+    msg[5] = sub_id;
+    memcpy(msg + 6, bencode, blen);
+    return meta_write_all(io, msg, 6 + blen);
+}
+
+// Reads one BT message. Non-extended messages of ANY legal size (including
+// multi-dozen-KB BITFIELD on large torrents) are drained cleanly without
+// tripping MAX_MSG_LEN. Returns MSG_EXTENDED (20) with payload buffered, a
+// non-extended message id with *plen=0 after draining, -2 on clean timeout,
+// or -1 on error/EOF.
+static int meta_recv_msg(meta_io *io, uint8_t *payload, uint32_t bufcap,
+                         uint32_t *plen, int timeout_ms) {
+    for (;;) {
+        uint32_t len_be;
+        int r = meta_read_exact(io, &len_be, 4, timeout_ms);
+        if (r == -2) return -2;
+        if (r != 0) return -1;
+        uint32_t len = ntohl(len_be);
+        if (len == 0) continue;   // keep-alive
+        if (len > META_MAX_SKIP_LEN) return -1;
+
+        uint8_t id;
+        if (meta_read_exact(io, &id, 1, 5000) != 0) return -1;
+        uint32_t body_len = len - 1;
+
+        if (id != MSG_EXTENDED || body_len > bufcap) {
+            uint8_t drain[4096];
+            uint32_t rem = body_len;
+            while (rem > 0) {
+                uint32_t chunk = rem < sizeof(drain) ? rem : (uint32_t)sizeof(drain);
+                if (meta_read_exact(io, drain, chunk, 5000) != 0) return -1;
+                rem -= chunk;
+            }
+            *plen = 0;
+            // Oversized extended message is skipped cleanly rather than aborting.
+            return id == MSG_EXTENDED ? 0 : id;
+        }
+
+        if (body_len && meta_read_exact(io, payload, body_len, 5000) != 0)
+            return -1;
+        *plen = body_len;
+        return id;
+    }
+}
+
+static int meta_open_tcp(peer_addr addr, meta_io *io) {
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
 #ifdef __SWITCH__
     int rcvbuf = 64 * 1024;
     int sndbuf = 16 * 1024;
     setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 #endif
-    // A peer that will serve the metadata answers the handshake in well under
-    // a second; one that accepted the SYN and went quiet used to hold a fetch
-    // worker for 10 s per read. The fetch runs on the play path, so: 5 s.
+    int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     set_timeout(sock, 5);
 
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(addr.port);
     sa.sin_addr.s_addr = addr.ip;
-    // Most announced addresses are dead; a live peer's SYN-ACK takes tens of
-    // milliseconds. 2 s (not PEER_CONNECT_SECS) cycles the workers faster.
     if (connect_timeout(sock, (struct sockaddr *)&sa, sizeof(sa), META_CONNECT_SECS) != 0) {
         close(sock);
-        set_err(err, errlen, "connection refused");
         return -1;
     }
+    io->sock = sock;
+    io->utp = NULL;
+    return 0;
+}
 
-    // Metadata fetch is TCP-only; wrap the socket so it can use the shared
-    // transport helpers (send_ext/recv_msg/read_full/write_full).
-    peer_conn mp = {0};
-    mp.sock = sock;
-    mp.stop = stop;
-    mp.deadline = armGetSystemTick() +
-                  (uint64_t)META_FETCH_SECS * armGetSystemTickFreq();
-    peer_conn *p = &mp;
+static int meta_open_utp(peer_addr addr, meta_io *io) {
+    if (utp_nb_fd() < 0) return -1;
+    if (__atomic_fetch_add(&s_meta_utp_active, 1, __ATOMIC_RELAXED) >= META_UTP_MAX_CONCURRENT) {
+        __atomic_fetch_sub(&s_meta_utp_active, 1, __ATOMIC_RELAXED);
+        return -1;
+    }
+    utp_nb_sess *s = utp_nb_connect(addr.ip, addr.port);
+    if (!s) {
+        __atomic_fetch_sub(&s_meta_utp_active, 1, __ATOMIC_RELAXED);
+        return -1;
+    }
+    io->sock = -1;
+    io->utp = s;
 
-    // Handshake with the extension-protocol bit (reserved byte 5, 0x10) set.
-    uint8_t hs[HANDSHAKE_LEN];
+    u64 freq = armGetSystemTickFreq();
+    u64 conn_end = armGetSystemTick() + (u64)2500 * freq / 1000ULL;
+    for (;;) {
+        if (meta_io_expired(io)) { meta_io_close(io); return -1; }
+        utp_nb_service();
+        int st = utp_nb_state(s);
+        if (st == 1) return 0;
+        if (st < 0 || armGetSystemTick() >= conn_end) {
+            meta_io_close(io);
+            return -1;
+        }
+        int ufd = utp_nb_fd();
+        if (ufd >= 0) {
+            struct pollfd pfd = { .fd = ufd, .events = POLLIN, .revents = 0 };
+            poll(&pfd, 1, 25);
+        } else {
+            svcSleepThread(20000000ULL);
+        }
+    }
+}
+
+static void build_bt_handshake(uint8_t hs[HANDSHAKE_LEN],
+                               const uint8_t info_hash[20],
+                               const uint8_t peer_id[20]) {
     hs[0] = 19;
     memcpy(hs + 1, "BitTorrent protocol", 19);
     memset(hs + 20, 0, 8);
-    hs[25] = 0x10;
+    hs[25] = 0x10;   // BEP 10 extension protocol bit
     memcpy(hs + 28, info_hash, 20);
     memcpy(hs + 48, peer_id, 20);
-    if (write_full(p, hs, HANDSHAKE_LEN) != 0) {
-        close(sock); set_err(err, errlen, "handshake send failed"); return -1;
+}
+
+// Perform MSE/PE handshake piggybacking our 68-byte BT handshake as IA.
+// Returns 0 on success (io->mse_active = true, peer's BT handshake validated
+// and its extension bit returned in *peer_ext), -1 on failure/unsupported.
+static int meta_handshake_mse(meta_io *io, const uint8_t info_hash[20],
+                              const uint8_t hs[HANDSHAKE_LEN], bool *peer_ext) {
+    uint8_t out[256];
+    size_t out_len = 0;
+    mse_peer_start(&io->mse, info_hash, hs, HANDSHAKE_LEN, out, &out_len);
+    if (out_len == 0) return -1;   // MSE stubbed out on this build
+
+    if (meta_raw_send(io, out, out_len) != 0) return -1;
+
+    uint8_t rx[1024];
+    size_t rx_len = 0;
+    u64 freq = armGetSystemTickFreq();
+    u64 hs_end = armGetSystemTick() + 4ULL * freq;
+    for (;;) {
+        if (meta_io_expired(io) || armGetSystemTick() > hs_end) return -1;
+        if (rx_len == sizeof(rx)) return -1;
+        int n = meta_raw_recv(io, rx + rx_len, sizeof(rx) - rx_len, 1000);
+        if (n < 0) return -1;
+        if (n == 0) continue;
+        rx_len += (size_t)n;
+
+        while (rx_len > 0) {
+            size_t consumed = 0, produced = 0;
+            uint8_t tx[256];
+            int r = mse_peer_feed(&io->mse, rx, rx_len, &consumed,
+                                  tx, sizeof(tx), &produced);
+            if (produced > 0 && meta_raw_send(io, tx, produced) != 0)
+                return -1;
+            if (consumed > 0) {
+                memmove(rx, rx + consumed, rx_len - consumed);
+                rx_len -= consumed;
+            }
+            if (r == MSE_DONE) {
+                io->mse_active = true;
+                if (rx_len > 0) {
+                    if (rx_len > sizeof(io->pre_buf)) return -1;
+                    mse_peer_decrypt(&io->mse, rx, rx_len);
+                    memcpy(io->pre_buf, rx, rx_len);
+                    io->pre_off = 0;
+                    io->pre_len = rx_len;
+                }
+                uint8_t resp[HANDSHAKE_LEN];
+                if (meta_read_exact(io, resp, HANDSHAKE_LEN, 4000) != 0)
+                    return -1;
+                if (resp[0] != 19 || memcmp(resp + 1, "BitTorrent protocol", 19) != 0)
+                    return -1;
+                if (memcmp(resp + 28, info_hash, 20) != 0) return -1;
+                *peer_ext = (resp[25] & 0x10) != 0;
+                return 0;
+            }
+            if (r == MSE_FAIL || r == MSE_PLAIN) return -1;
+            if (consumed == 0) break;   // need more bytes
+        }
     }
-    uint8_t resp[HANDSHAKE_LEN];
-    if (read_full(p, resp, HANDSHAKE_LEN) != 0) {
-        close(sock); set_err(err, errlen, "no handshake"); return -1;
+}
+
+static void parse_meta_pex(const uint8_t *data, size_t len,
+                           const meta_fetch_hooks *hooks, void *hook_ctx) {
+    if (!hooks || !hooks->on_pex || len == 0) return;
+    be_node *d = be_parse((const char *)data, len);
+    if (!d) return;
+    be_node *added = be_dict_get(d, "added");
+    if (added && added->type == BE_STR && added->str.len >= 6) {
+        peer_addr batch[64];
+        size_t n = added->str.len / 6;
+        if (n > 64) n = 64;
+        int cnt = 0;
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *p = (const uint8_t *)added->str.ptr + i * 6;
+            memcpy(&batch[cnt].ip, p, 4);
+            batch[cnt].port = (uint16_t)((p[4] << 8) | p[5]);
+            if (batch[cnt].port) cnt++;
+        }
+        if (cnt > 0) hooks->on_pex(hook_ctx, batch, cnt);
     }
-    if (memcmp(resp + 28, info_hash, 20) != 0) {
-        close(sock); set_err(err, errlen, "info_hash mismatch"); return -1;
-    }
-    if (!(resp[25] & 0x10)) {
-        close(sock); set_err(err, errlen, "peer without extensions"); return -1;
+    be_free(d);
+}
+
+int peer_fetch_metadata_ex(peer_addr addr, const uint8_t info_hash[20],
+                           const uint8_t peer_id[20], uint8_t **out, size_t *out_len,
+                           const meta_fetch_hooks *hooks, void *hook_ctx,
+                           const volatile bool *stop, char *err, size_t errlen) {
+    u64 freq = armGetSystemTickFreq();
+    meta_io io = {0};
+    io.sock = -1;
+    io.stop = stop;
+    io.deadline = armGetSystemTick() + (uint64_t)META_FETCH_SECS * freq;
+
+    uint8_t hs[HANDSHAKE_LEN];
+    build_bt_handshake(hs, info_hash, peer_id);
+
+    bool peer_ext = false;
+    bool handshaked = false;
+
+    // 1. Try plaintext TCP first (cheapest path).
+    if (meta_open_tcp(addr, &io) == 0) {
+        uint8_t resp[HANDSHAKE_LEN];
+        bool ok = meta_write_all(&io, hs, HANDSHAKE_LEN) == 0 &&
+                  meta_read_exact(&io, resp, HANDSHAKE_LEN, 4000) == 0 &&
+                  resp[0] == 19 &&
+                  memcmp(resp + 1, "BitTorrent protocol", 19) == 0 &&
+                  memcmp(resp + 28, info_hash, 20) == 0;
+        if (ok) {
+            peer_ext = (resp[25] & 0x10) != 0;
+            handshaked = true;
+        } else {
+            // Peer accepted TCP SYN but rejected plaintext handshake (common on
+            // MSE-only swarms or ISP-throttled Russian trackers): retry with MSE.
+            meta_io_close(&io);
+            if (!meta_io_expired(&io) && meta_open_tcp(addr, &io) == 0) {
+                if (meta_handshake_mse(&io, info_hash, hs, &peer_ext) == 0) {
+                    handshaked = true;
+                } else {
+                    meta_io_close(&io);
+                }
+            }
+            if (!handshaked) {
+                set_err(err, errlen, "no handshake");
+                return -1;
+            }
+        }
+    } else {
+        // 2. TCP connect failed (NAT/firewall): try µTP fallback (plaintext, then MSE).
+        if (!meta_io_expired(&io) && meta_open_utp(addr, &io) == 0) {
+            uint8_t resp[HANDSHAKE_LEN];
+            bool ok = meta_write_all(&io, hs, HANDSHAKE_LEN) == 0 &&
+                      meta_read_exact(&io, resp, HANDSHAKE_LEN, 4000) == 0 &&
+                      resp[0] == 19 &&
+                      memcmp(resp + 1, "BitTorrent protocol", 19) == 0 &&
+                      memcmp(resp + 28, info_hash, 20) == 0;
+            if (ok) {
+                peer_ext = (resp[25] & 0x10) != 0;
+                handshaked = true;
+            } else {
+                meta_io_close(&io);
+                if (!meta_io_expired(&io) && meta_open_utp(addr, &io) == 0) {
+                    if (meta_handshake_mse(&io, info_hash, hs, &peer_ext) == 0)
+                        handshaked = true;
+                    else
+                        meta_io_close(&io);
+                }
+            }
+        }
+        if (!handshaked) {
+            set_err(err, errlen, "connection refused");
+            return -1;
+        }
     }
 
-    // Advertise ut_metadata=1 to the peer.
-    static const char my_ehs[] = "d1:md11:ut_metadatai1eee";
-    if (send_ext(p, 0, my_ehs, sizeof(my_ehs) - 1) != 0) {
-        close(sock); set_err(err, errlen, "ext handshake send failed"); return -1;
+    if (!peer_ext) {
+        meta_io_close(&io);
+        set_err(err, errlen, "peer without extensions");
+        return -1;
     }
 
-    uint8_t *payload = malloc(MAX_MSG_LEN);
-    if (!payload) { close(sock); set_err(err, errlen, "out of memory"); return -1; }
+    // Advertise ut_metadata=1 and ut_pex=2 to the peer.
+    static const char my_ehs[] = "d1:md11:ut_metadatai1e6:ut_pexi2eee";
+    if (meta_send_ext(&io, 0, my_ehs, sizeof(my_ehs) - 1) != 0) {
+        meta_io_close(&io);
+        set_err(err, errlen, "ext handshake send failed");
+        return -1;
+    }
+
+    uint8_t *payload = malloc(META_EXT_BUF_CAP);
+    if (!payload) {
+        meta_io_close(&io);
+        set_err(err, errlen, "out of memory");
+        return -1;
+    }
 
     // Wait for the peer's extended handshake to learn its ut_metadata id + size.
+    // Peers often send a large BITFIELD + PORT + dozens of HAVE/ALLOWED_FAST
+    // messages before MSG_EXTENDED; drain all of them up to a 6-second deadline.
     int peer_ut_id = -1;
     int64_t meta_size = -1;
-    for (int i = 0; i < 16; i++) {
+    u64 ehs_deadline = armGetSystemTick() + 6ULL * freq;
+    for (int msgs = 0; msgs < 256 && !meta_io_expired(&io) && armGetSystemTick() < ehs_deadline; msgs++) {
         uint32_t plen = 0;
-        int id = recv_msg(p, payload, MAX_MSG_LEN, &plen);
+        int id = meta_recv_msg(&io, payload, META_EXT_BUF_CAP, &plen, 1500);
+        if (id == -2) continue;
         if (id < 0) break;
-        if (id != MSG_EXTENDED || plen < 1 || payload[0] != 0) continue;
+        if (id != MSG_EXTENDED || plen < 1) continue;
+        if (payload[0] == 2) {
+            parse_meta_pex(payload + 1, plen - 1, hooks, hook_ctx);
+            continue;
+        }
+        if (payload[0] != 0) continue;
 
         be_node *d = be_parse((const char *)payload + 1, plen - 1);
         if (d) {
@@ -309,79 +697,183 @@ int peer_fetch_metadata(peer_addr addr, const uint8_t info_hash[20],
         break;
     }
     if (peer_ut_id <= 0 || meta_size <= 0 || meta_size > MAX_META_SIZE) {
-        free(payload); close(sock);
+        free(payload);
+        meta_io_close(&io);
         set_err(err, errlen, "peer does not share metadata");
         return -1;
     }
 
-    uint8_t *meta = malloc(meta_size);
     int npieces = (int)((meta_size + META_PIECE_LEN - 1) / META_PIECE_LEN);
-    bool *got = calloc(npieces, 1);
-    if (!meta || !got) {
-        free(meta); free(got); free(payload); close(sock);
-        set_err(err, errlen, "out of memory"); return -1;
+    bool use_shared = hooks && hooks->on_meta_size && hooks->pick_pieces &&
+                      hooks->store_piece && hooks->finish;
+    if (use_shared) {
+        if (hooks->on_meta_size(hook_ctx, meta_size, npieces) != 0) {
+            free(payload);
+            meta_io_close(&io);
+            set_err(err, errlen, "metadata size mismatch");
+            return -1;
+        }
     }
 
-    // Request every metadata piece up front.
-    for (int i = 0; i < npieces; i++) {
-        char req[64];
-        int n = snprintf(req, sizeof(req), "d8:msg_typei0e5:piecei%dee", i);
-        send_ext(p, (uint8_t)peer_ut_id, req, (size_t)n);
+    uint8_t *local_meta = use_shared ? NULL : (uint8_t *)malloc((size_t)meta_size);
+    uint8_t *local_got  = use_shared ? NULL : (uint8_t *)calloc((size_t)npieces, 1);
+    uint8_t *in_flight  = (uint8_t *)calloc((size_t)npieces, 1);
+    if ((!use_shared && (!local_meta || !local_got)) || !in_flight) {
+        free(local_meta); free(local_got); free(in_flight);
+        free(payload);
+        meta_io_close(&io);
+        set_err(err, errlen, "out of memory");
+        return -1;
     }
 
-    // Collect data messages (ext sub-id == our advertised id, 1).
-    int received = 0;
-    int budget = npieces * 4 + 64;
-    while (received < npieces && budget-- > 0) {
+    int local_received = 0;
+    int inflight_cnt = 0;
+    int rejects = 0;
+    bool all_done = false;
+    u64 last_progress = armGetSystemTick();
+
+    while (!all_done && !meta_io_expired(&io)) {
+        // Fill the request pipeline up to META_PIPELINE_WIN in flight.
+        if (inflight_cnt < META_PIPELINE_WIN) {
+            int want = META_PIPELINE_WIN - inflight_cnt;
+            int picks[META_PIPELINE_WIN];
+            int npick = 0;
+            if (use_shared) {
+                npick = hooks->pick_pieces(hook_ctx, in_flight, npieces, picks, want);
+            } else {
+                for (int i = 0; i < npieces && npick < want; i++) {
+                    if (!local_got[i] && !in_flight[i]) picks[npick++] = i;
+                }
+            }
+            for (int k = 0; k < npick; k++) {
+                char req[64];
+                int n = snprintf(req, sizeof(req), "d8:msg_typei0e5:piecei%dee", picks[k]);
+                if (meta_send_ext(&io, (uint8_t)peer_ut_id, req, (size_t)n) != 0) {
+                    inflight_cnt = -1;
+                    break;
+                }
+                in_flight[picks[k]] = 1;
+                inflight_cnt++;
+            }
+            if (inflight_cnt < 0) break;
+            if (inflight_cnt == 0) {
+                // Another worker may have just completed the shared buffer.
+                if (use_shared) {
+                    if (hooks->finish(hook_ctx, info_hash, out, out_len) == 0) {
+                        free(in_flight); free(payload); meta_io_close(&io);
+                        return 0;
+                    }
+                }
+                break;
+            }
+        }
+
         uint32_t plen = 0;
-        int id = recv_msg(p, payload, MAX_MSG_LEN, &plen);
+        int id = meta_recv_msg(&io, payload, META_EXT_BUF_CAP, &plen, 2000);
+        if (id == -2) {
+            // Stall check: 8s without any metadata data -> move on to another peer.
+            if (armGetSystemTick() - last_progress > 8ULL * freq) break;
+            continue;
+        }
         if (id < 0) break;
-        if (id != MSG_EXTENDED || plen < 1 || payload[0] != 1) continue;
+        if (id != MSG_EXTENDED || plen < 1) continue;
+        if (payload[0] == 2) {
+            parse_meta_pex(payload + 1, plen - 1, hooks, hook_ctx);
+            continue;
+        }
+        if (payload[0] != 1) continue;
 
         be_node *d = be_parse((const char *)payload + 1, plen - 1);
         if (!d) continue;
         be_node *mt = be_dict_get(d, "msg_type");
         be_node *pc = be_dict_get(d, "piece");
-        bool is_data = mt && mt->type == BE_INT && mt->i == 1 &&
-                       pc && pc->type == BE_INT;
-        int idx = is_data ? (int)pc->i : -1;
-        size_t header_len = 1 + d->rawlen;  // sub-id byte + bencode dict
+        int mtype = (mt && mt->type == BE_INT) ? (int)mt->i : -1;
+        int idx   = (pc && pc->type == BE_INT) ? (int)pc->i : -1;
+        size_t header_len = 1 + d->rawlen;
         be_free(d);
 
-        if (!is_data || idx < 0 || idx >= npieces || got[idx]) continue;
+        if (mtype == 2) {
+            // BEP 9 reject: release slot and fail fast if peer refuses requests.
+            if (idx >= 0 && idx < npieces && in_flight[idx]) {
+                in_flight[idx] = 0;
+                if (inflight_cnt > 0) inflight_cnt--;
+            }
+            if (++rejects >= 2) {
+                free(local_meta); free(local_got); free(in_flight);
+                free(payload); meta_io_close(&io);
+                set_err(err, errlen, "peer rejected metadata");
+                return -1;
+            }
+            continue;
+        }
+
+        if (mtype != 1 || idx < 0 || idx >= npieces) continue;
+        if (in_flight[idx]) {
+            in_flight[idx] = 0;
+            if (inflight_cnt > 0) inflight_cnt--;
+        }
 
         int64_t expect = (idx == npieces - 1)
                              ? meta_size - (int64_t)idx * META_PIECE_LEN
                              : META_PIECE_LEN;
         if ((int64_t)plen - (int64_t)header_len < expect) continue;
 
-        memcpy(meta + (int64_t)idx * META_PIECE_LEN, payload + header_len, expect);
-        got[idx] = true;
-        received++;
+        last_progress = armGetSystemTick();
+        if (use_shared) {
+            bool done_now = false;
+            if (hooks->store_piece(hook_ctx, idx, payload + header_len,
+                                   (size_t)expect, &done_now) == 0 && done_now) {
+                all_done = true;
+            }
+        } else if (!local_got[idx]) {
+            memcpy(local_meta + (int64_t)idx * META_PIECE_LEN,
+                   payload + header_len, (size_t)expect);
+            local_got[idx] = 1;
+            if (++local_received >= npieces) all_done = true;
+        }
     }
 
     free(payload);
-    free(got);
-    close(sock);
+    free(in_flight);
+    meta_io_close(&io);
 
-    if (received < npieces) {
-        free(meta);
+    if (use_shared) {
+        if (!all_done) {
+            set_err(err, errlen, "incomplete metadata");
+            return -1;
+        }
+        if (hooks->finish(hook_ctx, info_hash, out, out_len) != 0) {
+            set_err(err, errlen, "invalid metadata hash");
+            return -1;
+        }
+        return 0;
+    }
+
+    free(local_got);
+    if (!all_done) {
+        free(local_meta);
         set_err(err, errlen, "incomplete metadata");
         return -1;
     }
 
-    // The reassembled metadata must hash to the info hash we asked for.
     uint8_t hash[20];
-    mbedtls_sha1(meta, meta_size, hash);
+    mbedtls_sha1(local_meta, (size_t)meta_size, hash);
     if (memcmp(hash, info_hash, 20) != 0) {
-        free(meta);
+        free(local_meta);
         set_err(err, errlen, "invalid metadata hash");
         return -1;
     }
 
-    *out = meta;
-    *out_len = meta_size;
+    *out = local_meta;
+    *out_len = (size_t)meta_size;
     return 0;
+}
+
+int peer_fetch_metadata(peer_addr addr, const uint8_t info_hash[20],
+                        const uint8_t peer_id[20], uint8_t **out, size_t *out_len,
+                        const volatile bool *stop, char *err, size_t errlen) {
+    return peer_fetch_metadata_ex(addr, info_hash, peer_id, out, out_len,
+                                  NULL, NULL, stop, err, errlen);
 }
 
 // ---------------------------------------------------------------------------

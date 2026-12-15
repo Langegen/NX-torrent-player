@@ -28,6 +28,12 @@ struct PlayHint
 void playJackettItem(const jackett::Item& item, const PlayHint& hint);
 void playMagnet(const std::string& magnet, const PlayHint& hint);
 
+// Queue a torrent / magnet / local .torrent file for downloading to local
+// storage (checks FAT32 4 GB limit and free space; shows file picker for packs).
+void downloadJackettItem(const jackett::Item& item, const PlayHint& hint);
+void downloadMagnet(const std::string& magnet, const PlayHint& hint);
+void downloadTorrentFile(const std::string& path, const PlayHint& hint);
+
 // One file of a torrent.
 struct VideoFile
 {

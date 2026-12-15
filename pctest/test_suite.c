@@ -205,6 +205,9 @@ typedef struct {
     // Answers the handshakes, then only ever sends a keep-alive a second:
     // alive enough for every socket timeout, never any metadata.
     bool trickle;
+    // Sends a 32 KiB BITFIELD (> old MAX_MSG_LEN) + 24 HAVE messages before
+    // the extended handshake to verify large-torrent metadata compatibility.
+    bool big_bitfield;
     volatile bool quit;
 } mock_peer;
 
@@ -247,6 +250,28 @@ static void serve_one(mock_peer *mp, int fd) {
     hs[25] |= 0x10;                       // we speak the extension protocol
     memcpy(hs + 48, "-MOCK00-abcdefghijkl", 20);
     if (write_all(fd, hs, 68) != 0) return;
+
+    if (mp->big_bitfield) {
+        // 32 KiB BITFIELD (id=5) + 24 HAVE messages (id=4) before MSG_EXTENDED.
+        uint32_t bflen = 32768;
+        uint8_t *bf = malloc(5 + bflen);
+        if (!bf) return;
+        uint32_t be = htonl(1 + bflen);
+        memcpy(bf, &be, 4);
+        bf[4] = 5;
+        memset(bf + 5, 0xFF, bflen);
+        int ok = write_all(fd, bf, 5 + bflen);
+        free(bf);
+        if (ok != 0) return;
+        for (int h = 0; h < 24; h++) {
+            uint8_t have[9];
+            uint32_t hl = htonl(5), idx = htonl((uint32_t)h);
+            memcpy(have, &hl, 4);
+            have[4] = 4;
+            memcpy(have + 5, &idx, 4);
+            if (write_all(fd, have, 9) != 0) return;
+        }
+    }
 
     char ehs[96];
     int en = snprintf(ehs, sizeof(ehs), "d1:md11:ut_metadatai%dee13:metadata_sizei%zuee",
@@ -673,6 +698,79 @@ static void test_trickling_peer_cancel(void) {
     printf("      PASSED\n");
 }
 
+static void test_big_bitfield_and_many_haves(void) {
+    printf("[9/10] Magnet: peer sending 32 KiB BITFIELD + 24 HAVE before ext handshake...\n");
+    trackers_reset();
+    meta_cache_clear(g_hash_hex);
+    g_dht_n = 0;
+
+    mock_peer mp;
+    peer_start(&mp);
+    mp.big_bitfield = true;
+    mock_tracker *tr = tracker_add("udp://mock.test:1/announce");
+    tr->peers[0] = loopback(mp.port);
+    tr->n = 1;
+    char magnet[256];
+    magnet_for(magnet, sizeof(magnet), "udp%3a%2f%2fmock.test%3a1%2fannounce");
+
+    torrent_meta t;
+    char err[256] = {0};
+    int rc = torrent_load_magnet(&t, magnet, err, sizeof(err));
+    printf("      rc=%d err='%s' served=%d\n", rc, err, mp.served);
+    CHECK(rc == 0);
+    CHECK(mp.served == 1);
+    check_loaded(&t);
+    torrent_unload(&t);
+    peer_stop(&mp);
+    printf("      PASSED\n");
+}
+
+static void test_long_utf8_path_and_padding(void) {
+    printf("[10/10] Metadata: long Cyrillic UTF-8 path (>256 B) and BEP 47 padding file...\n");
+    // Build a multi-file info dict with:
+    //  1) real file with >300-byte Cyrillic path ending in ".mkv" (via path.utf-8)
+    //  2) BEP 47 padding file (attr="p", 4096 bytes)
+    //  3) second real file right after padding (offset must include padding!)
+    const char *dir_ru =
+        "Очень_Длинное_Русское_Название_Сериала_Сезон_Первый_Полное_Издание_2026_1080p_BluRay_Remux";
+    const char *file_ru =
+        "Серия_01_Очень_Длинное_Название_Эпизода_С_Несколькими_Русскими_Звуковыми_Дорогами_И_Субтитрами_HDR10.mkv";
+    char *meta = malloc(4096);
+    CHECK(meta != NULL);
+    int64_t f1_len = 12288, pad_len = 4096, f2_len = 16384; // total = 32768 = 2 pieces
+    int n = snprintf(meta, 4096,
+                     "d5:filesl"
+                     "d6:lengthi%llde4:pathl5:a.mkve10:path.utf-8l%zu:%s%zu:%see"
+                     "d4:attr1:p6:lengthi%llde4:pathl4:.pad4:4096ee"
+                     "d6:lengthi%llde4:pathl8:ep02.mkvee"
+                     "e4:name5:ascii10:name.utf-812:Сериал12:piece lengthi16384e6:pieces40:",
+                     (long long)f1_len, strlen(dir_ru), dir_ru, strlen(file_ru), file_ru,
+                     (long long)pad_len, (long long)f2_len);
+    for (int i = 0; i < 40; i++) meta[n + i] = (char)(i + 1);
+    meta[n + 40] = 'e';
+    size_t mlen = (size_t)n + 41;
+
+    uint8_t ih[20];
+    mbedtls_sha1((const unsigned char *)meta, mlen, ih);
+    const char *trks[] = { "udp://tracker.opentrackr.org:1337/announce" };
+    torrent_meta t;
+    char err[256] = {0};
+    int rc = torrent_load_from_metadata(&t, (uint8_t *)meta, mlen, ih,
+                                        (char *const *)trks, 1, err, sizeof(err));
+    printf("      rc=%d err='%s' files=%d path_len=%zu\n",
+           rc, err, t.file_count, rc == 0 ? strlen(t.files[0].path) : 0);
+    CHECK(rc == 0);
+    CHECK(strcmp(t.name, "Сериал") == 0);
+    CHECK(t.file_count == 2);   // padding file skipped from user file list
+    CHECK(strlen(t.files[0].path) > 300);
+    CHECK(strstr(t.files[0].path, ".mkv") != NULL);
+    CHECK(t.files[0].offset == 0 && t.files[0].length == f1_len);
+    CHECK(t.files[1].offset == f1_len + pad_len && t.files[1].length == f2_len);
+    CHECK(t.total_len == f1_len + pad_len + f2_len);
+    torrent_unload(&t);
+    printf("      PASSED\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);   // the trickling peer writes to closed sockets
     printf("=========================================\n");
@@ -691,6 +789,8 @@ int main(void) {
     test_trackerless_no_peers();
     test_metadata_cache();
     test_trickling_peer_cancel();
+    test_big_bitfield_and_many_haves();
+    test_long_utf8_path_and_padding();
 
     meta_cache_clear(g_hash_hex);
     rmdir(TEST_META_DIR);

@@ -15,6 +15,7 @@
 
 #include "appdata.hpp"
 #include "browse.hpp"        // stremioStreamSource
+#include "downloads.hpp"
 #include "fsutil.hpp"
 #include "config.hpp"
 #include "i18n.hpp"
@@ -1377,16 +1378,102 @@ class SourcesView : public brls::Box
         if (s.kind == Source::Kind::Jackett)
         {
             jackett::Item ji = s.jitem;
-            row->registerAction(tr("Save to Local"), brls::BUTTON_Y, [ji](brls::View*) {
-                jackett::saveToLocalAsync(ji, [](bool ok, const std::string& msg) {
-                    auto* d = new brls::Dialog(ok ? tr("Saved to Local library") : msg);
-                    d->addButton("OK", []() {});
-                    d->open();
-                });
+            row->registerAction(tr("Actions"), brls::BUTTON_Y, [this, copy, ji](brls::View*) {
+                std::vector<std::string> opts = {
+                    tr("Download video"),
+                    tr("Save .torrent to Local"),
+                };
+                auto* dd = new brls::Dropdown(
+                    tr("Actions"), opts, [](int) {}, -1,
+                    [this, copy, ji](int sel) {
+                        if (sel == 0)
+                        {
+                            downloadSource(copy);
+                        }
+                        else if (sel == 1)
+                        {
+                            jackett::saveToLocalAsync(ji, [](bool ok, const std::string& msg) {
+                                auto* d = new brls::Dialog(ok ? tr("Saved to Local library") : msg);
+                                d->addButton("OK", []() {});
+                                d->open();
+                            });
+                        }
+                    });
+                brls::Application::pushActivity(new brls::Activity(dd));
+                return true;
+            });
+        }
+        else
+        {
+            row->registerAction(tr("Download"), brls::BUTTON_Y, [this, copy](brls::View*) {
+                downloadSource(copy);
                 return true;
             });
         }
         return row;
+    }
+
+    void downloadSource(const Source& s)
+    {
+        int activeSeason = filterSeason > 0 ? filterSeason : season;
+        int activeEp     = (activeSeason > 0 && activeSeason == season) ? episode : 0;
+        PlayHint hint    = hintFor(item, activeSeason, activeEp,
+                                   activeSeason == season ? episodesInSeason : 0, 2);
+
+        switch (s.kind)
+        {
+            case Source::Kind::Jackett:
+                downloadJackettItem(s.jitem, hint);
+                break;
+            case Source::Kind::StremioTorrent:
+                if (s.fileIdx >= 0)
+                {
+                    downloads::Request req;
+                    req.kind          = downloads::SourceKind::Torrent;
+                    req.title         = !hint.title.empty() ? hint.title : s.title;
+                    req.source        = s.src;
+                    req.fileIndex     = s.fileIdx;
+                    req.suggestedName = !s.title.empty() ? s.title : hint.title;
+                    req.expectedSize  = s.size;
+                    std::string err;
+                    if (!downloads::enqueue(req, err))
+                    {
+                        auto* d = new brls::Dialog(err);
+                        d->addButton("OK", []() {});
+                        d->open();
+                    }
+                    else
+                    {
+                        brls::Application::notify(tr("Added to downloads"));
+                    }
+                }
+                else
+                {
+                    downloadMagnet(s.src, hint);
+                }
+                break;
+            case Source::Kind::StremioUrl:
+            {
+                downloads::Request req;
+                req.kind          = downloads::SourceKind::Http;
+                req.title         = !hint.title.empty() ? hint.title : s.title;
+                req.source        = s.src;
+                req.suggestedName = !hint.title.empty() ? hint.title : s.title;
+                req.expectedSize  = s.size;
+                std::string err;
+                if (!downloads::enqueue(req, err))
+                {
+                    auto* d = new brls::Dialog(err);
+                    d->addButton("OK", []() {});
+                    d->open();
+                }
+                else
+                {
+                    brls::Application::notify(tr("Added to downloads"));
+                }
+                break;
+            }
+        }
     }
 
     // ---- playing --------------------------------------------------------------

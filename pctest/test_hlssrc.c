@@ -245,6 +245,47 @@ static void *srv_thread(void *arg) {
                               strlen(body));
             send_all(c, hdr, (size_t)hn);
             send_all(c, body, strlen(body));
+        } else if (strcmp(path, "/pngts.m3u8") == 0) {
+            const char *body =
+                "#EXTM3U\n"
+                "#EXTINF:1.0,\n/ts/seg0_png.png\n"
+                "#EXTINF:1.0,\n/ts/seg1_png.png\n"
+                "#EXT-X-ENDLIST\n";
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                              strlen(body));
+            send_all(c, hdr, (size_t)hn);
+            send_all(c, body, strlen(body));
+        } else if (strcmp(path, "/ts/seg0_png.png") == 0 || strcmp(path, "/ts/seg1_png.png") == 0) {
+            const uint8_t *src = (strcmp(path, "/ts/seg0_png.png") == 0) ? g_ts_seg0 : g_ts_seg1;
+            uint8_t fake_png[96];
+            memset(fake_png, 0xAA, sizeof(fake_png));
+            static const uint8_t png_sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+            memcpy(fake_png, png_sig, 8);
+            size_t total = sizeof(fake_png) + sizeof(g_ts_seg0);
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n"
+                              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                              total);
+            send_all(c, hdr, (size_t)hn);
+            send_all(c, fake_png, sizeof(fake_png));
+            send_all(c, src, sizeof(g_ts_seg0));
+        } else if (strcmp(path, "/master_audio.m3u8") == 0) {
+            const char *body =
+                "#EXTM3U\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,URI=\"audio/en.m3u8\"\n"
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",LANGUAGE=\"ru\",NAME=\"Russian\",DEFAULT=NO,URI=\"audio/ru.m3u8\"\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS=\"av01.0.08M.08\",AUDIO=\"aud\"\n"
+                "v2160/index.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\",AUDIO=\"aud\"\n"
+                "v720/index.m3u8\n";
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                              "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                              strlen(body));
+            send_all(c, hdr, (size_t)hn);
+            send_all(c, body, strlen(body));
         } else {
             send_all(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", 44);
         }
@@ -454,9 +495,52 @@ int main(void) {
 
         snprintf(url, sizeof(url), "http://127.0.0.1:%u/ts/seg0.ts", (unsigned)sv.port);
         hs = httpsrc_open_abortable(url, NULL, err, sizeof(err));
-        CHECK(hs == NULL);
-        CHECK(err[0] != 0);
-        printf("  ok: httpsrc range reads & non-range rejection\n");
+        CHECK(hs != NULL);
+        CHECK(httpsrc_size(hs) == (int64_t)sizeof(g_ts_seg0));
+        uint8_t ts0[sizeof(g_ts_seg0)];
+        CHECK(httpsrc_read(hs, 0, ts0, (int64_t)sizeof(ts0)) == (int64_t)sizeof(ts0));
+        CHECK(memcmp(ts0, g_ts_seg0, sizeof(ts0)) == 0);
+        httpsrc_close(hs);
+        printf("  ok: httpsrc range reads & HTTP 200 non-range playback\n");
+    }
+
+    // 7. Fake PNG header stripping on MPEG-TS segments (Russian balancer disguise).
+    {
+        char url[256], err[160] = {0};
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/pngts.m3u8", (unsigned)sv.port);
+        hlssrc *s = hlssrc_open_abortable(url, NULL, err, sizeof(err));
+        CHECK(s != NULL);
+        static uint8_t buf[188 * 64 * 2];
+        read_exact(s, buf, sizeof(buf));
+        uint8_t eof_byte = 0;
+        CHECK(hlssrc_read(s, &eof_byte, 1) == 0);
+        CHECK(memcmp(buf, g_ts_seg0, sizeof(g_ts_seg0)) == 0);
+        CHECK(memcmp(buf + sizeof(g_ts_seg0), g_ts_seg1, sizeof(g_ts_seg1)) == 0);
+        hlssrc_close(s);
+        printf("  ok: fake PNG header stripped from MPEG-TS segments\n");
+    }
+
+    // 8. Master playlist AV1 deprioritization + #EXT-X-MEDIA:TYPE=AUDIO parsing.
+    {
+        hlssrc_set_quality(0, false);
+        hlssrc_set_audio_lang("ru");
+        char url[256], err[160] = {0};
+        snprintf(url, sizeof(url), "http://127.0.0.1:%u/master_audio.m3u8", (unsigned)sv.port);
+        hlssrc *s = hlssrc_open_abortable(url, NULL, err, sizeof(err));
+        CHECK(s != NULL);
+        // Should pick avc1 variant (v720/index.m3u8 -> starts with seg0 byte 0x10), NOT av01 (seg2 0x30).
+        uint8_t b[16];
+        read_exact(s, b, sizeof(b));
+        CHECK(b[0] == 0x47 && b[1] == 0x10);
+        // Should expose 2 separate audio tracks, with Russian preferred at index 0.
+        CHECK(hlssrc_audio_count(s) == 2);
+        const hlssrc_audio_track *t0 = hlssrc_audio_get(s, 0);
+        const hlssrc_audio_track *t1 = hlssrc_audio_get(s, 1);
+        CHECK(t0 && strcmp(t0->lang, "ru") == 0 && strstr(t0->url, "/audio/ru.m3u8") != NULL);
+        CHECK(t1 && strcmp(t1->lang, "en") == 0 && strstr(t1->url, "/audio/en.m3u8") != NULL);
+        hlssrc_close(s);
+        hlssrc_set_audio_lang("");
+        printf("  ok: AV1 deprioritized & #EXT-X-MEDIA:TYPE=AUDIO tracks parsed\n");
     }
 
     stop_srv(&sv);

@@ -341,23 +341,18 @@ brls::View* playbackPane()
     });
     list->addView(subs);
 
-    auto* audioBoost = new brls::BooleanCell();
-    audioBoost->init(
-#ifdef __SWITCH__
-        tr("Boost quiet audio in handheld"),
-#else
-        tr("Boost quiet audio"),
-#endif
-        cfg.audioBoost, [](bool on) {
-        config::get().audioBoost = on;
-        config::save();
-        // The player re-reads this every frame, so it reaches a video that is
-        // already playing as well as the next one.
-    });
-    list->addView(audioBoost);
+    auto* audioLeveling = new brls::SelectorCell();
+    audioLeveling->init(tr("Volume leveling"), config::audioLevelingLabels(),
+                        cfg.audioLeveling, [](int sel) {
+                            config::get().audioLeveling = sel;
+                            config::get().audioBoost    = sel > 0;
+                            config::save();
+                        });
+    list->addView(audioLeveling);
     list->addView(caption(
-        tr("On by default. Lifts a 5.1 mix folded down to stereo, which plays "
-        "much quieter.")));
+        tr("Smooths sudden volume jumps between quiet dialogue and loud action "
+           "scenes. Works in both handheld and docked modes, and can also be "
+           "switched inside the player.")));
 
     auto* hwdec = new brls::BooleanCell();
     hwdec->init(tr("Hardware decoding"), cfg.hwDecode, [](bool on) {
@@ -1352,6 +1347,7 @@ brls::View* networkPane()
                 config::get().proxyUrl = out;
                 config::save();
                 http::applyProxy();
+                torrent_set_http_proxy(out.c_str());
                 proxyCell->setDetailText(out.empty() ? tr("Off") : out);
             },
             tr("Proxy"), tr("e.g. http://host:3128 or socks5h://host:1080"), 256,

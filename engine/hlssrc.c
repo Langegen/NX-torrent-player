@@ -15,11 +15,16 @@
 
 #define HS_MAX_HEADERS     16
 #define HS_MAX_HEADER_LEN  512
+#define HS_MAX_AUDIO_TRACKS 16
 #define HS_MAX_M3U8_BYTES  (4 * 1024 * 1024)
 #define HS_MAX_INIT_BYTES  (4 * 1024 * 1024)
 #define HS_MAX_SEG_BYTES   (32 * 1024 * 1024)
 #define HS_RETRIES         2
 #define HS_TAIL_PROBE_WIN  (512 * 1024)
+
+static const char kDefaultUA[] =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
 static char g_ca[512];
 static char g_proxy[512];
@@ -27,12 +32,16 @@ static char g_headers[HS_MAX_HEADERS][HS_MAX_HEADER_LEN];
 static int g_header_count = 0;
 static int g_prefer_height = 0;
 static bool g_hide_4k = false;
+static char g_audio_lang[32];
 
 void hlssrc_set_ca(const char *p) { snprintf(g_ca, sizeof(g_ca), "%s", p ? p : ""); }
 void hlssrc_set_proxy(const char *p) { snprintf(g_proxy, sizeof(g_proxy), "%s", p ? p : ""); }
 void hlssrc_set_quality(int prefer_height, bool hide_4k) {
     g_prefer_height = prefer_height;
     g_hide_4k = hide_4k;
+}
+void hlssrc_set_audio_lang(const char *lang) {
+    snprintf(g_audio_lang, sizeof(g_audio_lang), "%s", lang ? lang : "");
 }
 
 void hlssrc_set_headers(const char *const *headers, int count) {
@@ -68,7 +77,18 @@ typedef struct {
     char *url;
     int height;
     int64_t bandwidth;
+    bool is_av1;
+    char audio_group[128];
 } hls_variant;
+
+typedef struct {
+    char group_id[128];
+    char lang[32];
+    char name[128];
+    char url[2048];
+    bool is_default;
+    bool autoselect;
+} hls_media_audio;
 
 struct hlssrc {
     CURL *curl;
@@ -84,6 +104,10 @@ struct hlssrc {
     int header_count;
     int prefer_height;
     bool hide_4k;
+    char audio_lang[32];
+
+    hlssrc_audio_track audio_tracks[HS_MAX_AUDIO_TRACKS];
+    int audio_track_count;
 
     char *init_url;
     int64_t init_range_off;
@@ -286,7 +310,7 @@ static int fetch_mem(hlssrc *s, const char *url,
             if (hs_strcasecmp_n(s->headers[i], "user-agent:", 11) == 0) has_ua = true;
             hdrs = curl_slist_append(hdrs, s->headers[i]);
         }
-        if (!has_ua) curl_easy_setopt(c, CURLOPT_USERAGENT, "NX-torrent-player");
+        if (!has_ua) curl_easy_setopt(c, CURLOPT_USERAGENT, kDefaultUA);
         if (hdrs) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
 
         curl_easy_setopt(c, CURLOPT_URL, url);
@@ -490,14 +514,46 @@ static bool is_master_playlist(const char *src, size_t len) {
     return false;
 }
 
-static char *pick_master_variant(const hlssrc *s, const char *base_url,
+static bool hs_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        if (hs_strcasecmp_n(p, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static bool lang_matches_pref(const char *track_lang, const char *pref) {
+    if (!track_lang || !track_lang[0] || !pref || !pref[0]) return false;
+    // Match exact ("ru" == "ru"), prefix ("ru-RU" starts with "ru"), or
+    // 2/3-letter ISO equivalents ("ru"/"rus", "en"/"eng", "fr"/"fra"/"fre").
+    size_t plen = strlen(pref);
+    if (hs_strcasecmp_n(track_lang, pref, plen) == 0 &&
+        (track_lang[plen] == '\0' || track_lang[plen] == '-' || track_lang[plen] == '_'))
+        return true;
+    if (hs_strcasecmp_n(pref, "ru", 2) == 0 && hs_strcasecmp_n(track_lang, "rus", 3) == 0) return true;
+    if (hs_strcasecmp_n(pref, "rus", 3) == 0 && hs_strcasecmp_n(track_lang, "ru", 2) == 0) return true;
+    if (hs_strcasecmp_n(pref, "en", 2) == 0 && hs_strcasecmp_n(track_lang, "eng", 3) == 0) return true;
+    if (hs_strcasecmp_n(pref, "eng", 3) == 0 && hs_strcasecmp_n(track_lang, "en", 2) == 0) return true;
+    if (hs_strcasecmp_n(pref, "fr", 2) == 0 &&
+        (hs_strcasecmp_n(track_lang, "fra", 3) == 0 || hs_strcasecmp_n(track_lang, "fre", 3) == 0))
+        return true;
+    return false;
+}
+
+static char *pick_master_variant(hlssrc *s, const char *base_url,
                                  const char *src, size_t len) {
     hls_variant *vars = NULL;
     size_t vcount = 0, vcap = 0;
 
+    hls_media_audio *audios = NULL;
+    size_t acount = 0, acap = 0;
+
     bool have_pending = false;
     int pend_h = 0;
     int64_t pend_bw = 0;
+    bool pend_av1 = false;
+    char pend_audio[128] = {0};
 
     size_t pos = 0;
     if (len >= 3 && (unsigned char)src[0] == 0xEF &&
@@ -523,11 +579,38 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
             free(line);
             continue;
         }
-        if (hs_strcasecmp_n(t, "#EXT-X-STREAM-INF:", 18) == 0) {
+        if (hs_strcasecmp_n(t, "#EXT-X-MEDIA:", 13) == 0) {
+            char type[32] = {0}, uri[2048] = {0}, grp[128] = {0};
+            if (extract_attr(t + 13, "TYPE", type, sizeof(type)) &&
+                hs_strcasecmp_n(type, "AUDIO", 5) == 0 &&
+                extract_attr(t + 13, "URI", uri, sizeof(uri)) && uri[0] &&
+                extract_attr(t + 13, "GROUP-ID", grp, sizeof(grp)) && grp[0]) {
+                if (acount == acap) {
+                    size_t ncap = acap ? acap * 2 : 8;
+                    hls_media_audio *na = (hls_media_audio *)realloc(audios, ncap * sizeof(*na));
+                    if (na) { audios = na; acap = ncap; }
+                }
+                if (acount < acap) {
+                    hls_media_audio *a = &audios[acount++];
+                    memset(a, 0, sizeof(*a));
+                    snprintf(a->group_id, sizeof(a->group_id), "%s", grp);
+                    resolve_url(base_url, uri, a->url, sizeof(a->url));
+                    extract_attr(t + 13, "LANGUAGE", a->lang, sizeof(a->lang));
+                    extract_attr(t + 13, "NAME", a->name, sizeof(a->name));
+                    char fl[16] = {0};
+                    if (extract_attr(t + 13, "DEFAULT", fl, sizeof(fl)))
+                        a->is_default = (hs_strcasecmp_n(fl, "YES", 3) == 0);
+                    if (extract_attr(t + 13, "AUTOSELECT", fl, sizeof(fl)))
+                        a->autoselect = (hs_strcasecmp_n(fl, "YES", 3) == 0);
+                }
+            }
+        } else if (hs_strcasecmp_n(t, "#EXT-X-STREAM-INF:", 18) == 0) {
             have_pending = true;
             pend_h = 0;
             pend_bw = 0;
-            char val[64];
+            pend_av1 = false;
+            pend_audio[0] = 0;
+            char val[256];
             if (extract_attr(t + 18, "RESOLUTION", val, sizeof(val))) {
                 const char *x = strchr(val, 'x');
                 if (!x) x = strchr(val, 'X');
@@ -535,6 +618,9 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
             }
             if (extract_attr(t + 18, "BANDWIDTH", val, sizeof(val)))
                 pend_bw = strtoll(val, NULL, 10);
+            if (extract_attr(t + 18, "CODECS", val, sizeof(val)))
+                pend_av1 = hs_contains_ci(val, "av01");
+            extract_attr(t + 18, "AUDIO", pend_audio, sizeof(pend_audio));
         } else if (t[0] != '#' && have_pending) {
             have_pending = false;
             char abs_url[2048];
@@ -549,6 +635,8 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
             vars[vcount].url = strdup(abs_url);
             vars[vcount].height = pend_h;
             vars[vcount].bandwidth = pend_bw;
+            vars[vcount].is_av1 = pend_av1;
+            snprintf(vars[vcount].audio_group, sizeof(vars[vcount].audio_group), "%s", pend_audio);
             if (vars[vcount].url) vcount++;
         } else if (t[0] != '#') {
             have_pending = false;
@@ -558,6 +646,7 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
 
     if (vcount == 0) {
         free(vars);
+        free(audios);
         return NULL;
     }
 
@@ -568,6 +657,13 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
             if (vars[i].height <= 1080) { have_non4k = true; break; }
         }
     }
+    // Deprioritize AV1 when H.264/HEVC alternatives exist (AV1 is software-only
+    // and too slow for Switch hardware).
+    bool have_non_av1 = false;
+    for (size_t i = 0; i < vcount; i++) {
+        if (have_non4k && vars[i].height > 1080) continue;
+        if (!vars[i].is_av1) { have_non_av1 = true; break; }
+    }
 
     size_t best = 0;
     bool best_valid = false;
@@ -575,6 +671,7 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
 
     for (size_t i = 0; i < vcount; i++) {
         if (have_non4k && vars[i].height > 1080) continue;
+        if (have_non_av1 && vars[i].is_av1) continue;
         if (!best_valid) {
             best = i;
             best_valid = true;
@@ -601,10 +698,39 @@ static char *pick_master_variant(const hlssrc *s, const char *base_url,
         }
     }
 
+    // Attach external #EXT-X-MEDIA:TYPE=AUDIO tracks for the selected variant.
+    s->audio_track_count = 0;
+    if (vars[best].audio_group[0] && acount > 0) {
+        int best_audio = -1;
+        for (size_t i = 0; i < acount && s->audio_track_count < HS_MAX_AUDIO_TRACKS; i++) {
+            if (strcmp(audios[i].group_id, vars[best].audio_group) != 0) continue;
+            int idx = s->audio_track_count++;
+            snprintf(s->audio_tracks[idx].url, sizeof(s->audio_tracks[idx].url), "%s", audios[i].url);
+            snprintf(s->audio_tracks[idx].lang, sizeof(s->audio_tracks[idx].lang), "%s", audios[i].lang);
+            snprintf(s->audio_tracks[idx].name, sizeof(s->audio_tracks[idx].name), "%s", audios[i].name);
+            s->audio_tracks[idx].is_default = audios[i].is_default;
+            if (lang_matches_pref(audios[i].lang, s->audio_lang)) {
+                if (best_audio < 0 || audios[i].is_default) best_audio = idx;
+            }
+        }
+        if (best_audio < 0) {
+            for (int i = 0; i < s->audio_track_count; i++) {
+                if (s->audio_tracks[i].is_default) { best_audio = i; break; }
+            }
+        }
+        if (best_audio > 0) {
+            hlssrc_audio_track tmp = s->audio_tracks[best_audio];
+            memmove(&s->audio_tracks[1], &s->audio_tracks[0],
+                    (size_t)best_audio * sizeof(tmp));
+            s->audio_tracks[0] = tmp;
+        }
+    }
+
     char *chosen = vars[best].url;
     vars[best].url = NULL;
     for (size_t i = 0; i < vcount; i++) free(vars[i].url);
     free(vars);
+    free(audios);
     return chosen;
 }
 
@@ -792,6 +918,31 @@ static int ensure_key_loaded(hlssrc *s, int key_idx) {
 }
 #endif
 
+// Many Russian online balancers (Rezka/Alloha/Collaps/Kodik/Ashdi via Lampac)
+// prepend fake PNG/GIF/JPEG/BMP bytes before the first MPEG-TS sync byte 0x47
+// to disguise .ts segments as images. Strip leading garbage up to 4 KiB once
+// a valid 188-byte TS packet cadence is verified.
+static size_t strip_ts_garbage(uint8_t *buf, size_t len) {
+    if (len < 188 || buf[0] == 0x47) return len;
+    size_t limit = len < 4096 ? len : 4096;
+    for (size_t i = 1; i + 188 <= len && i < limit; i++) {
+        if (buf[i] != 0x47) continue;
+        bool match = false;
+        if (i + 376 < len)
+            match = (buf[i + 188] == 0x47 && buf[i + 376] == 0x47);
+        else if (i + 188 < len)
+            match = (buf[i + 188] == 0x47);
+        else
+            match = ((len - i) == 188);
+        if (match) {
+            size_t rem = len - i;
+            memmove(buf, buf + i, rem);
+            return rem;
+        }
+    }
+    return len;
+}
+
 static int fetch_segment(hlssrc *s, size_t idx, uint8_t **out_buf, size_t *out_len) {
     const hls_seg *seg = &s->segs[idx];
     uint8_t *buf = NULL;
@@ -842,6 +993,9 @@ static int fetch_segment(hlssrc *s, size_t idx, uint8_t **out_buf, size_t *out_l
         return -1;
 #endif
     }
+
+    if (s->init_len == 0 && buf && len >= 188)
+        len = strip_ts_garbage(buf, len);
 
     *out_buf = buf;
     *out_len = len;
@@ -894,6 +1048,7 @@ static hlssrc *create_hlssrc(const volatile bool *abort) {
     }
     s->prefer_height = g_prefer_height;
     s->hide_4k = g_hide_4k;
+    snprintf(s->audio_lang, sizeof(s->audio_lang), "%s", g_audio_lang);
     return s;
 }
 
@@ -1056,6 +1211,15 @@ hlssrc *hlssrc_open_with_manifest(const char *eff_url, const char *manifest,
         return NULL;
     }
     return s;
+}
+
+int hlssrc_audio_count(const hlssrc *s) {
+    return s ? s->audio_track_count : 0;
+}
+
+const hlssrc_audio_track *hlssrc_audio_get(const hlssrc *s, int index) {
+    if (!s || index < 0 || index >= s->audio_track_count) return NULL;
+    return &s->audio_tracks[index];
 }
 
 int64_t hlssrc_size(const hlssrc *s) {

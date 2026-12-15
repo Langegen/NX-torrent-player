@@ -47,6 +47,7 @@
 #endif
 #include "browse.hpp"  // openEpisodeById, for the next-episode card
 #include "config.hpp"
+#include "downloads.hpp"
 #include "history.hpp"
 #include "library.hpp"
 #include "platform_ui.hpp"
@@ -126,10 +127,30 @@ constexpr double kStartRateMargin = 1.3;
 // than that: (bitrate * margin / rate - 1) of a second is lost per second.
 constexpr double kStartDeficitSecs = 60.0;
 
-// The loudness boost (Options -> Boost quiet audio). Realtime normalisation to
-// a consistent target: quiet 5.1 dialogue comes up without clipping the loud
-// scenes, and a native stereo track is left roughly where it is.
-constexpr const char* kAudioBoostFilter = "dynaudnorm=f=200:g=11:p=0.9:m=10";
+// Constant volume / volume leveling (Options & Player -> Audio). Smooths
+// sudden volume swings between quiet dialogue and loud action scenes.
+//   0 = Off
+//   1 = Standard (YouTube Stable Volume style: gentle gain, smooth window)
+//   2 = Strong (Night / tight dynamic range for noisy environments)
+const char* audioLevelingFilter(int mode)
+{
+    switch (mode)
+    {
+        case 1: return "dynaudnorm=f=150:g=15:p=0.9:m=8:s=12:r=0.8";
+        case 2: return "dynaudnorm=f=100:g=7:p=0.92:m=15:s=6:r=0.9";
+        default: return "";
+    }
+}
+
+std::string audioLevelingLabel(int mode)
+{
+    switch (mode)
+    {
+        case 1: return tr("Standard");
+        case 2: return tr("Strong");
+        default: return tr("Off");
+    }
+}
 
 // How long before the end the "next episode" card comes up.
 constexpr double kNextCardSecs = 30.0;
@@ -163,21 +184,11 @@ std::string speedLabel(size_t i)
     return l[i] ? l[i] : tr("Normal");
 }
 
-// Whether the boost should be on right now. Handheld only: the built-in
-// speakers are what it exists for -- docked, the TV or receiver has all the
-// gain anyone needs and the compression would only flatten the mix.
-//
-// appletGetOperationMode() is a cached read of a variable libnx updates from
-// the applet message loop borealis already pumps, not an IPC round trip, so it
-// is safe on a per-frame path -- unlike the nifm call that used to freeze it.
-bool audioBoostWanted()
+// Volume leveling mode active right now (works in both handheld and docked).
+int audioLevelingWanted()
 {
-#ifdef __SWITCH__
-    return config::get().audioBoost
-           && appletGetOperationMode() == AppletOperationMode_Handheld;
-#else
-    return config::get().audioBoost;
-#endif
+    int m = config::get().audioLeveling;
+    return (m < 0 || m > 2) ? 0 : m;
 }
 
 // Analog scrubbing. Rate is (tilt^2) * base, so a light push creeps and a full
@@ -384,6 +395,23 @@ bool isDirectUrl(const std::string& source)
              path.compare(path.size() - 8, 8, ".torrent") == 0);
 }
 
+bool isLocalMediaPath(const std::string& source)
+{
+    if (source.empty()) return false;
+    if (source.rfind("http://", 0) == 0 || source.rfind("https://", 0) == 0 ||
+        source.rfind("magnet:", 0) == 0)
+        return false;
+    if (source.size() >= 8 &&
+        source.compare(source.size() - 8, 8, ".torrent") == 0)
+        return false;
+    return downloads::isVideoFileName(source);
+}
+
+void playerKeepAwake(int delta)
+{
+    keepAwake(delta);
+}
+
 namespace
 {
 // "https://host:8090/a/b/Film.2024.mkv?x=1" -> "host:8090". For the loading
@@ -438,14 +466,17 @@ MpvView::MpvView(const std::string& source, const PlayerArt& art,
     , currentTitle(titleOverride)
     , currentSourceType(sourceType)
 {
-    direct = isDirectUrl(source);
+    localFile = isLocalMediaPath(source);
+    direct    = localFile || isDirectUrl(source);
     if (direct)
         playUrl = source;
     else
         viaTorrServer = !torrserver::base().empty();
     if (currentSourceType.empty())
     {
-        if (this->watch.online.active)
+        if (localFile)
+            currentSourceType = "Local";
+        else if (this->watch.online.active)
             currentSourceType = "Online";
         else if (!this->watch.itemId.empty())
             currentSourceType = "Stremio";
@@ -465,6 +496,9 @@ MpvView::MpvView(const std::string& source, const PlayerArt& art,
     // during a long film -- there is no controller input while watching, which
     // is exactly what the idle timer counts. Cleared in the destructor.
     keepAwake(+1);
+    // Pause any active background download while streaming/playing so Switch
+    // keeps full Wi-Fi/SD/RAM/BSD-socket headroom for smooth playback.
+    downloads::setPlaybackActive(true);
 
     this->setGrow(1.0f);
     this->setBackgroundColor(nvgRGB(0, 0, 0));
@@ -579,11 +613,10 @@ void MpvView::startEngine(const std::string& source, int fileIndex)
         }
     }
 
-    // A URL needs no engine: mpv opens it itself (the connect happens on mpv's
-    // own thread, inside loadfile).
+    // A URL or local video needs no engine: mpv opens it itself.
     if (direct)
     {
-        if (statusLabel) statusLabel->setText(tr("Connecting..."));
+        if (statusLabel) statusLabel->setText(localFile ? tr("Opening file...") : tr("Connecting..."));
         if (!startMpv())
         {
             openFailed = true;   // keep the reason on screen
@@ -771,6 +804,10 @@ bool MpvView::startMpv()
     // upfront to eliminate clock drift between media stream and the hardware audio driver.
     mpv_set_option_string(mpv, "audio-samplerate", "48000");
     mpv_set_option_string(mpv, "audio-channels", "stereo");
+    // Larger audio ring buffer prevents ao_hos underruns/stuttering during
+    // transient CPU/Wi-Fi/IO spikes or live audio filter transitions.
+    mpv_set_option_string(mpv, "audio-buffer", "0.5");
+    mpv_set_option_string(mpv, "audio-stream-silence", "yes");
 #else
     mpv_set_option_string(mpv, "audio-channels",
                           platform_ui::isMobile() ? "stereo" : "auto-safe");
@@ -797,12 +834,10 @@ bool MpvView::startMpv()
     // Borealis drives the 60 Hz swap loop; letting mpv sleep for target time
     // stalls the UI/render thread.
     mpv_set_option_string(mpv, "video-timing-offset", "0");
-    // Even so a 5.1 master downmixed to stereo sits well below a native stereo
-    // track on the Switch's own speakers, which is what the boost is for (see
-    // audioBoostWanted -- handheld only, and switchable in Options). Kept in
-    // sync with the dock state from pumpEvents afterwards.
-    boostApplied = audioBoostWanted();
-    mpv_set_option_string(mpv, "af", boostApplied ? kAudioBoostFilter : "");
+    // Constant volume / volume leveling (0=Off, 1=Standard, 2=Strong). Kept in
+    // sync from pumpEvents so changes in Options or the player panel apply live.
+    levelingApplied = audioLevelingWanted();
+    mpv_set_option_string(mpv, "af", audioLevelingFilter(levelingApplied));
 
     // Preferred track languages (Options). mpv falls back to the file's default
     // track when nothing matches, so a wrong guess costs nothing.
@@ -920,7 +955,7 @@ bool MpvView::startMpv()
     mpv_set_option_string(mpv, "hdr-compute-peak", "no");
     // A dead host should fail the open with a reason, not hang on the
     // loading screen (FFmpeg's http has no timeout of its own by default).
-    if (direct)
+    if (direct && !localFile)
         mpv_set_option_string(mpv, "network-timeout", "30");
 
     if (mpv_initialize(mpv) < 0)
@@ -1008,6 +1043,20 @@ bool MpvView::startMpv()
 void MpvView::loadDirectUrl(const std::string& rawUrl, double seekToSec)
 {
     if (!mpv) return;
+    if (localFile)
+    {
+        if (seekToSec >= 0.0)
+        {
+            char st[32];
+            std::snprintf(st, sizeof(st), "%.1f", seekToSec);
+            mpv_set_property_string(mpv, "start", st);
+        }
+        mpvUrl = rawUrl;
+        const char* cmd[] = { "loadfile", rawUrl.c_str(), nullptr };
+        mpv_command(mpv, cmd);
+        brls::Logger::info("loadfile local video: {}", rawUrl);
+        return;
+    }
     std::string url   = rawUrl;
     std::string proxy = http::proxyFor(url);
 
@@ -1076,6 +1125,12 @@ void MpvView::loadDirectUrl(const std::string& rawUrl, double seekToSec)
         hlssrc_set_proxy(proxy.c_str());
         hlssrc_set_headers(hdrPtrs.empty() ? nullptr : hdrPtrs.data(), (int)hdrPtrs.size());
         hlssrc_set_quality(config::get().onlinePreferQuality, config::get().hide4k);
+        std::string prefLang = config::get().audioLang == "auto"
+                                   ? config::consoleLang()
+                                   : config::get().audioLang;
+        hlssrc_set_audio_lang(prefLang.c_str());
+        stream_hls_audio_clear();
+        hlsAudioAttached = false;
         mpv_set_property_string(mpv, "http-proxy", "");
         if (isHttps)
             url = (looksLikeHls(url) ? "nxhls://" : "nxhttps://") + url.substr(8);
@@ -3150,6 +3205,31 @@ void MpvView::openTrackMenu()
             mpv_set_property_string(mpv, "volume", "100");
         }));
 
+    content->addView(new StepperCell(
+        tr("Volume leveling"),
+        []() { return audioLevelingLabel(audioLevelingWanted()); },
+        [this](int d) {
+            int cur = audioLevelingWanted();
+            int nxt = cur + d;
+            if (nxt < 0 || nxt > 2) return false;
+            config::get().audioLeveling = nxt;
+            config::get().audioBoost    = nxt > 0;
+            config::save();
+            levelingApplied = nxt;
+            setMpvPropAsync(mpv, "af", audioLevelingFilter(nxt));
+            brls::Logger::info("[audio] volume leveling -> {}", nxt);
+            return true;
+        },
+        [this]() {
+            int nxt = (audioLevelingWanted() + 1) % 3;
+            config::get().audioLeveling = nxt;
+            config::get().audioBoost    = nxt > 0;
+            config::save();
+            levelingApplied = nxt;
+            setMpvPropAsync(mpv, "af", audioLevelingFilter(nxt));
+            brls::Logger::info("[audio] volume leveling -> {}", nxt);
+        }));
+
     // Playback speed. Also on L/R in the player itself (see nudgeSpeed), which
     // steps through this same list -- hence the shared kSpeeds.
     content->addView(new StepperCell(
@@ -3480,6 +3560,7 @@ MpvView::~MpvView()
     // Playback is ending: let the OS dim/sleep on idle again -- unless the
     // next episode's player, built before this one is destroyed, is up.
     keepAwake(-1);
+    downloads::setPlaybackActive(false);
 
     // Last chance to tell Stremio where playback stopped. Uses the position
     // sampled during playback (see logStats) -- mpv is about to be destroyed,
@@ -3567,14 +3648,12 @@ void MpvView::pumpEvents()
     }
 #endif
 
-    // The boost follows the dock state, which can change mid-film -- putting the
-    // console on the dock has to drop it, and taking it off has to bring it
-    // back. Only touches mpv on an actual transition.
-    if (bool want = audioBoostWanted(); want != boostApplied)
+    // Keep the volume leveling filter in sync with config changes.
+    if (int want = audioLevelingWanted(); want != levelingApplied)
     {
-        boostApplied = want;
-        setMpvPropAsync(mpv, "af", want ? kAudioBoostFilter : "");
-        brls::Logger::info("[audio] loudness boost {}", want ? "on" : "off");
+        levelingApplied = want;
+        setMpvPropAsync(mpv, "af", audioLevelingFilter(want));
+        brls::Logger::info("[audio] volume leveling -> {}", want);
     }
 
     // Scalers follow the dock state too: docked, 1080p output needs bilinear
@@ -3599,6 +3678,32 @@ void MpvView::pumpEvents()
                 fileLoaded = true;
                 brls::Logger::info("[mpv event] file loaded");
                 startupMark("mpv opened the file (header + index read)");
+#ifdef __SWITCH__
+                // Attach external #EXT-X-MEDIA:TYPE=AUDIO tracks discovered by
+                // hlssrc when opening an HLS master playlist with demuxed audio.
+                if (direct && !hlsAudioAttached && stream_hls_audio_count() > 0)
+                {
+                    hlsAudioAttached = true;
+                    int cnt = stream_hls_audio_count();
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        char u[2048] = { 0 }, ttl[128] = { 0 }, lng[32] = { 0 };
+                        if (stream_hls_audio_get(i, u, sizeof(u), ttl, sizeof(ttl),
+                                                 lng, sizeof(lng)) && u[0])
+                        {
+                            const char* flag = (i == 0) ? "select" : "auto";
+                            const char* cmd[] = {
+                                "audio-add", u, flag,
+                                ttl[0] ? ttl : "Audio",
+                                lng[0] ? lng : nullptr,
+                                nullptr
+                            };
+                            mpv_command_async(mpv, 0, cmd);
+                        }
+                    }
+                    brls::Logger::info("[player] attached {} external HLS audio track(s)", cnt);
+                }
+#endif
                 // Ask the subtitle addons now: the buffering wait is dead time
                 // for the network anyway, and the list has to be there before
                 // the first X press for the menu to be worth anything.
@@ -3634,7 +3739,7 @@ void MpvView::pumpEvents()
                     double dur  = obsDur > 0 ? obsDur : lastDurSec;
                     double pos  = obsPos > 0 ? obsPos : lastPosSec;
                     bool nearEnd = dur <= 0 || pos >= dur - 15.0;
-                    if (!nearEnd && direct && !mpvUrl.empty() && streamRetries < 3)
+                    if (!nearEnd && direct && !localFile && !mpvUrl.empty() && streamRetries < 3)
                     {
                         streamRetries++;
                         brls::Logger::warning(
@@ -4618,11 +4723,11 @@ void MpvView::updateInfoOverlay()
     if (dt < 0.5)
         return;
 
-    // A URL: no engine, so what mpv knows is all there is to show.
+    // A URL or local file: no engine, so what mpv knows is all there is to show.
     if (direct || viaTorrServer)
     {
         infoLastSample = now;
-        const char* transport = "http (FFmpeg)";
+        const char* transport = localFile ? "local file" : "http (FFmpeg)";
         if (hlsProxy)
             transport = "hls_proxy (curl)";
         else if (mpvUrl.rfind("nxhls", 0) == 0)
@@ -4637,10 +4742,11 @@ void MpvView::updateInfoOverlay()
                       "Speed: %.1f MB/s\n"
                       "Buffered ahead: %.0f s\n"
                       "Last error: %s",
-                      !viaTorrServer ? "DIRECT STREAM"
+                      localFile      ? "LOCAL FILE"
+                      : !viaTorrServer ? "DIRECT STREAM"
                       : direct       ? "TORRSERVER STREAM"
                                      : "TORRSERVER: waiting for the stream URL",
-                      playUrl.empty() ? "-" : urlHost(playUrl).c_str(),
+                      localFile ? "SD / Storage" : (playUrl.empty() ? "-" : urlHost(playUrl).c_str()),
                       transport,
                       obsCacheSpeed / (1024.0 * 1024.0), obsCacheSecs,
                       stream_http_err[0] ? stream_http_err : "-");

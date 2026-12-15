@@ -428,6 +428,11 @@ const std::vector<std::string>& uiWidthLabels()
     return v;
 }
 
+std::vector<std::string> audioLevelingLabels()
+{
+    return { tr("Off"), tr("Standard"), tr("Strong") };
+}
+
 void load()
 {
     // config.json, or after a cut save its .tmp / the version before.
@@ -485,6 +490,16 @@ void load()
     cfg.subtitles    = readBool(body, "subtitles", cfg.subtitles);
     cfg.hwDecode     = readBool(body, "hwDecode", cfg.hwDecode);
     cfg.audioBoost   = readBool(body, "audioBoost", cfg.audioBoost);
+    if (body.find("\"audioLeveling\"") != std::string::npos)
+    {
+        cfg.audioLeveling = readInt(body, "audioLeveling", cfg.audioLeveling);
+        if (cfg.audioLeveling < 0 || cfg.audioLeveling > 2) cfg.audioLeveling = 0;
+        cfg.audioBoost = cfg.audioLeveling > 0;
+    }
+    else
+    {
+        cfg.audioLeveling = cfg.audioBoost ? 1 : 0;
+    }
     // mpv's own range; a hand-edited value outside it is pulled back in.
     auto eq = [&](const char* key, int dflt) {
         int v = readInt(body, key, dflt);
@@ -532,7 +547,8 @@ void load()
     {
         if (cfg.handheldUiWidth == kDefaultHandheldUiWidth)
             cfg.handheldUiWidth = kDefaultAndroidUiWidth;
-        cfg.audioBoost = false;
+        cfg.audioBoost    = false;
+        cfg.audioLeveling = 0;
     }
 #endif
 
@@ -623,7 +639,8 @@ bool save()
     kv("subLang", jsonStr(cfg.subLang));
     kv("subtitles", b(cfg.subtitles));
     kv("hwDecode", b(cfg.hwDecode));
-    kv("audioBoost", b(cfg.audioBoost));
+    kv("audioBoost", b(cfg.audioLeveling > 0));
+    kv("audioLeveling", n(cfg.audioLeveling));
     kv("picBrightness", n(cfg.picBrightness));
     kv("picContrast", n(cfg.picContrast));
     kv("picGamma", n(cfg.picGamma));

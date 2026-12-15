@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "config.hpp"
+#include "downloads.hpp"
 #include "i18n.hpp"
 #include "library.hpp"
 #include "online/online_manager.hpp"
@@ -738,7 +739,95 @@ class OnlineView : public brls::Box
                 return true;
             });
         }
+        if (copy.method != online::OnlineMethod::Link)
+        {
+            row->registerAction(tr("Download"), brls::BUTTON_Y, [this, live, copy](brls::View*) {
+                if (*live) downloadOnlineEntry(copy);
+                return true;
+            });
+        }
         return row;
+    }
+
+    void downloadOnlineEntry(const online::OnlineEntry& e)
+    {
+        if (activeBalancer < 0 || activeBalancer >= (int)balancers.size()) return;
+        const online::BalancerInfo& bal = balancers[(size_t)activeBalancer];
+
+        auto queueResolved = [this](const online::OnlineEntry& resolved) {
+            std::string url = resolved.url;
+            if (!resolved.qualities.empty())
+            {
+                // Pick preferred quality or highest available.
+                int bestIdx = -1;
+                for (size_t i = 0; i < resolved.qualities.size(); i++)
+                {
+                    if (preferQuality > 0 && resolved.qualities[i].height == preferQuality)
+                    {
+                        bestIdx = (int)i;
+                        break;
+                    }
+                    if (bestIdx < 0 || resolved.qualities[i].height > resolved.qualities[(size_t)bestIdx].height)
+                        bestIdx = (int)i;
+                }
+                if (bestIdx >= 0 && !resolved.qualities[(size_t)bestIdx].url.empty())
+                    url = resolved.qualities[(size_t)bestIdx].url;
+            }
+            if (url.empty())
+            {
+                auto* d = new brls::Dialog(tr("No downloadable stream URL found."));
+                d->addButton("OK", []() {});
+                d->open();
+                return;
+            }
+            std::string title = item.title;
+            int s = resolved.season > 0 ? resolved.season : selectedSeason;
+            int ep = resolved.episode > 0 ? resolved.episode
+                                          : (currentPage.perEpisodeMode ? selectedEpisode : 0);
+            if (item.isSeries() && s > 0 && ep > 0)
+                title += " S" + std::to_string(s) + "E" + std::to_string(ep);
+            else if (!resolved.title.empty() && resolved.title != item.title)
+                title += " - " + resolved.title;
+
+            downloads::Request req;
+            req.kind          = downloads::SourceKind::Http;
+            req.title         = title;
+            req.source        = url;
+            req.suggestedName = title;
+            req.httpHeaders   = resolved.headers;
+            std::string err;
+            if (!downloads::enqueue(req, err))
+            {
+                auto* d = new brls::Dialog(err);
+                d->addButton("OK", []() {});
+                d->open();
+                return;
+            }
+            brls::Application::notify(tr("Added to downloads"));
+        };
+
+        if (e.method == online::OnlineMethod::Call)
+        {
+            if (resolvingCall) return;
+            resolvingCall = true;
+            auto live = alive;
+            online::resolveCallAsync(bal.pluginId, e.url, e,
+                                     [this, live, queueResolved](online::ResolveResult r) {
+                                         if (!*live) return;
+                                         resolvingCall = false;
+                                         if (!r.ok)
+                                         {
+                                             auto* d = new brls::Dialog(
+                                                 r.error.empty() ? tr("Download failed") : r.error);
+                                             d->addButton("OK", []() {});
+                                             d->open();
+                                             return;
+                                         }
+                                         queueResolved(r.entry);
+                                     });
+            return;
+        }
+        queueResolved(e);
     }
 
     void activateEntry(const online::OnlineEntry& e,

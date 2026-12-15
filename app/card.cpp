@@ -865,6 +865,19 @@ class CardView : public brls::Box
                 row2->addView(ui::chip(tr("Seasons: ") + std::to_string(seasons) +
                                        " \xC2\xB7 " + tr("Episodes: ") +
                                        std::to_string(eps)));
+            if (!it.nextEpAirDate.empty() && it.nextEpSeason > 0 && it.nextEpNumber > 0)
+            {
+                std::string dt = content::formatAirDate(it.nextEpAirDate, i18n::lang());
+                if (!dt.empty())
+                {
+                    std::string nextTxt = std::string(tr("Next: ")) +
+                                          "S" + std::to_string(it.nextEpSeason) +
+                                          "E" + std::to_string(it.nextEpNumber) +
+                                          " \xC2\xB7 " + dt;
+                    row2->addView(ui::chip(nextTxt, nvgRGBA(40, 120, 210, 200),
+                                           nvgRGB(255, 255, 255)));
+                }
+            }
         }
         else if (it.runtimeMin > 0)
             row2->addView(ui::chip(runtimeText(it.runtimeMin)));
@@ -1106,6 +1119,8 @@ class CardView : public brls::Box
             const content::Season& s = st->d.seasons[i];
             std::string name = s.number == 0 ? tr("Specials")
                                              : tr("Season ") + std::to_string(s.number);
+            if (s.number > 0 && s.airDate.size() >= 4)
+                name += " (" + s.airDate.substr(0, 4) + ")";
             int idx = (int)i;
             auto* b = ui::actionButton(name, false, [this, idx]() { selectSeason(idx); }, true);
             b->setShrink(0.0f);  // full width each; the bar scrolls instead
@@ -1222,8 +1237,15 @@ class CardView : public brls::Box
                 }
                 openWithDefaultMode(c->d.item, season, number, count, true, true);
             };
+            std::string epSub = content::formatAirDate(e.airDate, i18n::lang());
+            if (e.runtimeMin > 0)
+            {
+                std::string rt = std::to_string(e.runtimeMin) + " " + tr("min");
+                epSub = epSub.empty() ? rt : (epSub + " \xC2\xB7 " + rt);
+            }
+            std::string epBadge = content::isFutureAirDate(e.airDate) ? tr("Upcoming") : "";
             auto* card = ui::wideCard(title, id, e.stillUrl, "", prog, st->alive, onClick,
-                                      236.0f);
+                                      236.0f, epSub, epBadge);
             // X: pick another release (or choose source when Ask/Online mode is active).
             card->registerAction(tr("Releases"), brls::BUTTON_X,
                                  [weak, season, number, count](brls::View*) {

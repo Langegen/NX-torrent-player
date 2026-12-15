@@ -232,9 +232,8 @@ int udp_announce(const char *url, const uint8_t info_hash[20],
         peers[count].port = (uint16_t)((aresp[off + 4] << 8) | aresp[off + 5]);
         if (peers[count].port) count++;
     }
-    if (count == 0) {
-        set_err(err, errlen, "tracker UDP OK mais 0 peer");
-        return -1;
-    }
+    // A valid announce reply with 0 peers means the tracker is healthy and
+    // simply has no peers for this info_hash right now. Return 0 (not -1) so
+    // the caller does not penalise a working tracker with a 10-minute cooldown.
     return count;
 }

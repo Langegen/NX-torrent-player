@@ -51,3 +51,7 @@
 // Generated mpv shaders: the picture settings' saturation, one file per value
 // (picture.cpp).
 #define APPDATA_SHADERS  APPDATA_DIR "/shaders"
+
+// Downloaded videos saved locally for offline playback, plus persisted queue.
+#define APPDATA_DOWNLOADS    APPDATA_DIR "/downloads"
+#define APPDATA_DOWNLOADS_DB APPDATA_DIR "/downloads.json"

@@ -1496,7 +1496,11 @@ class EpisodeDetailActivity : public AddonSourcePicker
             if (!line.empty()) line += "     ";
             line += s;
         };
-        add(formatYear(ep.released));
+        std::string rel = content::formatAirDate(ep.released, i18n::lang());
+        if (rel.empty()) rel = formatYear(ep.released);
+        if (!rel.empty() && content::isFutureAirDate(ep.released))
+            rel = std::string(tr("Airs ")) + rel;
+        add(rel);
         add(tr("Season ") + std::to_string(ep.season));
         add(tr("Episode ") + std::to_string(ep.episode));
         if (!seriesRating.empty()) add(kStar + " " + seriesRating);
@@ -2083,8 +2087,24 @@ class SeriesDetailActivity : public brls::Activity
         cap->setFontSize(20.0f);
         cap->setSingleLine(true);
         cap->setWidth(320.0f);  // truncates (and, when focused, scrolls) to here
-        cap->setMarginBottom(8.0f);
+        std::string relDate = content::formatAirDate(v.released, i18n::lang());
+        cap->setMarginBottom(relDate.empty() ? 8.0f : 2.0f);
         col->addView(cap);
+        if (!relDate.empty())
+        {
+            auto* dateLbl = new brls::Label();
+            dateLbl->setText(content::isFutureAirDate(v.released)
+                                 ? (std::string(tr("Upcoming")) + " \xC2\xB7 " + relDate)
+                                 : relDate);
+            dateLbl->setFontSize(14.0f);
+            dateLbl->setTextColor(content::isFutureAirDate(v.released)
+                                      ? nvgRGBA(120, 190, 255, 240)
+                                      : theme::textDim());
+            dateLbl->setSingleLine(true);
+            dateLbl->setWidth(320.0f);
+            dateLbl->setMarginBottom(6.0f);
+            col->addView(dateLbl);
+        }
 
         auto* thumb = new EpisodeThumb();
         thumb->caption  = cap;  // scroll it while this still is focused

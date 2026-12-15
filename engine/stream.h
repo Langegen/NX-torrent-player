@@ -29,4 +29,13 @@ int stream_register_hls(mpv_handle *mpv, const volatile bool *abort);
 // show: mpv itself only reports "loading failed".
 extern char stream_http_err[160];
 
+// External #EXT-X-MEDIA:TYPE=AUDIO tracks discovered when an HLS master
+// playlist opened via nxhls:// or nxhttps://. URLs are already rewritten to
+// nxhls:// / nxhlshttp:// so mpv can attach them with `audio-add` in-process.
+void stream_hls_audio_clear(void);
+int  stream_hls_audio_count(void);
+bool stream_hls_audio_get(int index, char *url_out, size_t url_cap,
+                          char *title_out, size_t title_cap,
+                          char *lang_out, size_t lang_cap);
+
 #endif

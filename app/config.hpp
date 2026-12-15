@@ -70,12 +70,17 @@ struct Config
     // Show subtitles at all. Off means mpv loads none rather than picking one.
     bool subtitles = true;
 
-    // Lift the loudness of a 5.1 track downmixed to stereo (mpv's dynaudnorm).
-    // On by default on Switch handheld (see MpvView::pumpEvents).
+    // Constant volume / volume leveling (mpv dynaudnorm filter). Smooths
+    // volume swings between quiet dialogue and loud action scenes in both
+    // handheld and docked modes:
+    //   0 = Off, 1 = Standard (balanced), 2 = Strong (night / tight leveling).
+    // `audioBoost` is kept for backward compatibility with older config files.
 #ifdef __SWITCH__
-    bool audioBoost = true;
+    bool audioBoost   = true;
+    int audioLeveling = 1;
 #else
-    bool audioBoost = false;
+    bool audioBoost   = false;
+    int audioLeveling = 0;
 #endif
 
     // The picture in handheld: mpv's video equalizer and color shader
@@ -249,6 +254,9 @@ enum EndAction
     END_ACTION_COUNT,
 };
 const std::vector<std::string>& endActionLabels();
+
+// Volume leveling mode labels for Options (0 = Off, 1 = Standard, 2 = Strong).
+std::vector<std::string> audioLevelingLabels();
 
 // The UI language with "auto" resolved: "en", "fr" or "ru".
 std::string effectiveUiLang(const std::string& setting);

@@ -22,11 +22,24 @@ extern "C" {
 
 typedef struct hlssrc hlssrc;
 
+typedef struct {
+    char url[2048];
+    char lang[32];
+    char name[128];
+    bool is_default;
+} hlssrc_audio_track;
+
 // Process-wide configuration, snapshotted when hlssrc_open_* runs.
 void hlssrc_set_ca(const char *ca_path);
 void hlssrc_set_proxy(const char *proxy);
 void hlssrc_set_headers(const char *const *headers, int count);
 void hlssrc_set_quality(int prefer_height, bool hide_4k);
+void hlssrc_set_audio_lang(const char *lang);
+
+// Separate #EXT-X-MEDIA:TYPE=AUDIO tracks discovered in a master playlist for
+// the chosen video variant. Index 0 is the preferred / default track.
+int hlssrc_audio_count(const hlssrc *s);
+const hlssrc_audio_track *hlssrc_audio_get(const hlssrc *s, int index);
 
 // Opens an HLS stream from `url` (http:// or https://). Aborts immediately if
 // `*abort` turns true (outlives the returned hlssrc).

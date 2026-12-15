@@ -37,7 +37,7 @@ export default {
           {
             status: "ok",
             service: "NX-torrent-player TMDB Proxy",
-            version: "1.4",
+            version: "1.5",
             endpoints: {
               api: "/3/{endpoint}",
               images: "/t/p/{size}/{path}",
