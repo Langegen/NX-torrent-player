@@ -3,9 +3,12 @@
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "online/lampac_provider.hpp"
+#include "online/lampac_rch.hpp"
 #include "online/nx_plugin_provider.hpp"
 #include "online/online_types.hpp"
 
@@ -209,6 +212,142 @@ int main()
         CHECK(out.pluginId == in.pluginId);
         CHECK(out.balancerId == in.balancerId);
         CHECK(out.voiceName == in.voiceName);
+    }
+
+    // 7. Lampac RCH challenge detection + parseLampacPageJson rejection
+    {
+        const std::string chBody = R"({"rch":true,"nws":"wss://rc.bwa.ad/nws"})";
+        auto ch = online::parseLampacRchChallenge(chBody);
+        CHECK(ch.isRch);
+        CHECK(ch.nwsUrl == "wss://rc.bwa.ad/nws");
+
+        auto pr = online::parseLampacPageJson(chBody, "https://rc.bwa.ad", "", 0, 0, false);
+        CHECK(!pr.ok);
+        CHECK(!pr.error.empty());
+
+        auto notCh = online::parseLampacRchChallenge(R"({"rch":false,"data":[{"method":"play","url":"https://x/1.m3u8"}]})");
+        CHECK(!notCh.isRch);
+    }
+
+    // 8. NWS message & RchClient command parsing + builders
+    {
+        std::string m1;
+        std::vector<std::string> a1;
+        CHECK(online::parseNwsMessage(R"({"method":"Connected","args":["conn_123"]})", m1, a1));
+        CHECK(m1 == "Connected" && a1.size() == 1 && a1[0] == "\"conn_123\"");
+
+        std::string m2;
+        std::vector<std::string> a2;
+        CHECK(online::parseNwsMessage(R"({"method":"RchRegistry","args":["1.2.3.4","conn_123","apk"]})", m2, a2));
+        CHECK(m2 == "RchRegistry" && a2.size() == 3);
+
+        // RchClient GET with headers + returnHeaders=false
+        const std::string rchGet =
+            R"({"method":"RchClient","args":["rch_1","https://api.example.com/embed/361",null,{"user-agent":"Mozilla/5.0","sec-ch-ua":"\"Chromium\";v=\"131\"","Origin":"https://kinokrad.my"},false]})";
+        std::string m3;
+        std::vector<std::string> a3;
+        CHECK(online::parseNwsMessage(rchGet, m3, a3));
+        CHECK(m3 == "RchClient");
+        online::RchClientCommand cmd;
+        CHECK(online::parseRchClientCommand(a3, cmd));
+        CHECK(cmd.rchId == "rch_1");
+        CHECK(cmd.url == "https://api.example.com/embed/361");
+        CHECK(!cmd.hasData);
+        CHECK(!cmd.returnHeaders);
+        CHECK(cmd.headers.size() == 3);
+        CHECK(cmd.headers[1].first == "sec-ch-ua");
+        CHECK(cmd.headers[1].second == "\"Chromium\";v=\"131\"");
+
+        // RchClient POST with data + returnHeaders=true
+        const std::string rchPost =
+            R"({"method":"RchClient","args":["rch_2","https://api.example.com/post","q=fight&x=1",null,true]})";
+        std::string m4;
+        std::vector<std::string> a4;
+        CHECK(online::parseNwsMessage(rchPost, m4, a4));
+        CHECK(online::parseRchClientCommand(a4, cmd));
+        CHECK(cmd.rchId == "rch_2");
+        CHECK(cmd.hasData && cmd.data == "q=fight&x=1");
+        CHECK(cmd.headers.empty());
+        CHECK(cmd.returnHeaders);
+
+        std::string reg = online::buildRchRegistryMessage("rc.bwa.ad");
+        CHECK(reg.find("\"method\":\"RchRegistry\"") != std::string::npos);
+        CHECK(reg.find("\"host\":\"rc.bwa.ad\"") != std::string::npos);
+        CHECK(reg.find("\"rchtype\":\"apk\"") != std::string::npos);
+
+        std::string env = online::buildRchHeadersEnvelope(
+            "hello \"world\"\nline2",
+            { { "Content-Type", "text/html" }, { "X-Test", "1" } },
+            "https://final.example/path?a=1");
+        CHECK(env.find("\"body\":\"hello \\\"world\\\"\\nline2\"") != std::string::npos);
+        CHECK(env.find("\"Content-Type\":\"text/html\"") != std::string::npos);
+        CHECK(env.find("\"currentUrl\":\"https://final.example/path?a=1\"") != std::string::npos);
+    }
+
+    // 9. isSafeRchFetchUrl SSRF protection
+    {
+        CHECK(online::isSafeRchFetchUrl("https://api.vkvideo.ru/method/test", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://127.0.0.1:9118/admin", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://localhost/secret", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://192.168.1.1/", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://10.0.0.5:8080/", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://172.16.5.1/", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://169.254.169.254/latest", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("http://[::1]:8080/", "https://rc.bwa.ad"));
+        CHECK(!online::isSafeRchFetchUrl("file:///etc/passwd", "https://rc.bwa.ad"));
+        // LAN Lampac server may fetch local targets
+        CHECK(online::isSafeRchFetchUrl("http://192.168.1.50:8080/api", "http://192.168.1.10:9118"));
+    }
+
+    // 10. RFC 6455 WebSocket upgrade + framing
+    {
+        std::string req = online::wsBuildUpgradeRequest("rc.bwa.ad", "/nws?id=abc&ver=1", "dGhlIHNhbXBsZSBub25jZQ==");
+        CHECK(req.find("GET /nws?id=abc&ver=1 HTTP/1.1\r\n") == 0);
+        CHECK(req.find("Upgrade: websocket\r\n") != std::string::npos);
+
+        const uint8_t mask[4] = { 0x12, 0x34, 0x56, 0x78 };
+        std::string frame1 = online::wsEncodeFrame(0x01, "hello", mask);
+        std::string longStr(300, 'A');
+        std::string frame2 = online::wsEncodeFrame(0x01, longStr, mask);
+
+        std::string rx = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n" + frame1 + frame2;
+        bool ok = false;
+        CHECK(online::wsParseUpgradeResponse(rx, ok));
+        CHECK(ok);
+
+        online::WsFrame outF;
+        CHECK(online::wsTryDecodeFrame(rx, outF) == online::WsDecodeStatus::Frame);
+        CHECK(outF.fin && outF.opcode == 0x01 && outF.payload == "hello");
+
+        // Partial frame returns NeedMore
+        std::string partial = frame2.substr(0, 10);
+        CHECK(online::wsTryDecodeFrame(partial, outF) == online::WsDecodeStatus::NeedMore);
+
+        CHECK(online::wsTryDecodeFrame(rx, outF) == online::WsDecodeStatus::Frame);
+        CHECK(outF.fin && outF.opcode == 0x01 && outF.payload == longStr);
+        CHECK(rx.empty());
+
+        std::string pingFrame = online::wsEncodeFrame(0x09, "p", mask);
+        CHECK(online::wsTryDecodeFrame(pingFrame, outF) == online::WsDecodeStatus::Frame);
+        CHECK(outF.opcode == 0x09 && outF.payload == "p");
+    }
+
+    // 11. BWA redirect bootstrapper & blocked direct API detection
+    {
+        const std::string bwaRedirectJs = R"js(
+(function() {
+  'use strict';
+  var hostrc = ["https://rc.bwa.ad/online.js?v23012026","https://rc.bwa.ad/sisi.js?v23012026"];
+  Lampa.Utils.putScriptAsync(["https://rc.bwa.ad/online/js/lite/events", "https://rc.bwa.ad/sisi/js/lite/events"], function() {});
+})();
+)js";
+        CHECK(online::extractLampacRedirectBase(bwaRedirectJs, "https://bwa.ad") == "https://rc.bwa.ad");
+        CHECK(online::extractLampacRedirectBase(bwaRedirectJs, "https://rc.bwa.ad").empty());
+
+        const std::string blockedJson =
+            R"({"streams":[{"kind":"hls","quality":"1080p","voice":"Краденый источник","url":"https://api.bwa.ad/zp/k/v.m3u8"}]})";
+        CHECK(online::isBlockedBwaEventsResponse(blockedJson));
+        CHECK(!online::isBlockedBwaEventsResponse(R"([{"balanser":"veoveo","url":"/lite/veoveo"}])"));
     }
 
     std::printf("test_online: ALL PASSED\n");

@@ -133,6 +133,7 @@ ${CXX:-g++} -O1 -g -Wall -std=c++17 \
 ${CXX:-g++} -O1 -g -Wall -std=c++17 \
     -DONLINE_NO_UI -Iapp \
     app/online/lampac_provider.cpp \
+    app/online/lampac_rch.cpp \
     app/online/nx_plugin_provider.cpp \
     app/json.cpp \
     pctest/test_online.cpp \

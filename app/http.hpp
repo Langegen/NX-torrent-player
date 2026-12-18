@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // The app's HTTP calls. Blocking: every caller here already runs them off the
@@ -66,13 +68,24 @@ struct RequestOptions
     std::string userPwd;         // "username:password" for HTTP Basic Auth
     std::string username;        // Separate username/password (safe when containing ':')
     std::string password;
+    std::string userAgent;       // Optional override; defaults to "NX-torrent-player" if not in headers
     long timeoutSec = 25;
     bool followLocation = true;
+    bool autoDecompress = false; // Enables CURLOPT_ACCEPT_ENCODING=""
+    size_t maxBytes = 0;         // Optional body cap (0 = default kMaxBody)
+    std::string* effectiveUrlOut = nullptr;
+    std::vector<std::pair<std::string, std::string>>* responseHeadersOut = nullptr;
 };
 
 // Generic HTTP request. Returns false on network/TLS failure.
 bool request(const std::string& url, const RequestOptions& opt, std::string& resp,
              std::string& err, long* status = nullptr);
+
+// Opens a TLS/TCP connection (honoring bundled CA store + configured proxy)
+// with CURLOPT_CONNECT_ONLY=1 and HTTP/1.1 ALPN. Caller owns the returned
+// CURL* handle (passed as void* to keep curl.h out of http.hpp) and must
+// call curl_easy_cleanup((CURL*)outCurl).
+bool connectRaw(const std::string& url, long timeoutSec, void*& outCurl, std::string& err);
 
 // Re-reads the proxy from config (Options -> Network). Call after load and
 // after every change.

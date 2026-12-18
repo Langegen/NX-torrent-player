@@ -38,6 +38,10 @@ struct ResolveResult
 // Returns true when at least one online plugin is configured and enabled.
 bool hasEnabledPlugins();
 
+// Aborts/joins active online RCH WebSocket and fetch threads at app exit.
+void abortAll();
+void shutdown();
+
 // Looks up a plugin config by id, or nullptr if not found.
 const config::OnlinePluginConfig* findPluginConfig(const std::string& id);
 

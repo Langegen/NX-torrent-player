@@ -686,7 +686,7 @@ brls::View* onlinePane()
         {
             pluginsBox->addView(caption(tr(
                 "No plugins added yet. Add a Lampa/Lampac server or plugin URL "
-                "(e.g. https://app.bwa.ad/online.js or http://IP:9118) or an NX Online Plugin.")));
+                "(e.g. https://app.bwa.ad/online.js, https://rc.bwa.ad, or http://IP:9118) or an NX Online Plugin.")));
             return;
         }
 
@@ -825,7 +825,7 @@ brls::View* onlinePane()
 
     list->addView(caption(tr(
         "Supports Lampa/Lampac servers and plugin URLs (e.g. https://app.bwa.ad/online.js, "
-        "http://192.168.1.10:9118), as well as custom NX Online Plugin v1 endpoints. "
+        "https://rc.bwa.ad, http://192.168.1.10:9118), as well as custom NX Online Plugin v1 endpoints. "
         "Browser-only DOM scripts (like online_mod.js) are not supported natively.")));
     return pane;
 }

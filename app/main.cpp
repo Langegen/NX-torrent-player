@@ -76,6 +76,7 @@
 #include "bookmarks.hpp"
 #include "home.hpp"
 #include "library.hpp"
+#include "online/online_manager.hpp"
 #include "sync/sync_manager.hpp"
 
 extern "C" {
@@ -2823,6 +2824,7 @@ int main(int argc, char* argv[])
     // dropped save is not lost.
     brls::Application::getExitEvent()->subscribe([]() {
         http::abortAll();
+        online::abortAll();
         hls_proxy_abort_all();
         torrent_meta_abort_all();  // magnet fetches on the worker pool
     });
@@ -2841,6 +2843,9 @@ int main(int argc, char* argv[])
     // Stop any background download cleanly (flushing its .part file) before
     // tearing down curl, workers, and the torrent engine.
     downloads::shutdown();
+
+    // Join online RCH WebSocket & fetch threads before workers/http shutdown.
+    online::shutdown();
 
     // The network pool's threads, joined before main() returns (see
     // workers.hpp): a request still running past it would crash on the Switch.

@@ -6,6 +6,15 @@ The text under a version heading is the GitHub release description, which the
 app also shows in About → View changelog. So a section holds plain text and
 lists only, no headings or emphasis.
 
+## 1.5.1 — 18 December 2026
+
+Fix for BWA online plugin (`app.bwa.ad/online.js`), native Lampac RCH (`/nws`) protocol support, and clearer online plugin connection error reporting.
+
+Online Streaming & Plugins
+- Fixed `https://app.bwa.ad/online.js` and BWA balancers by sending `rchtype=apk` and `original_language` on Lampac/BWA requests, resolving the placeholder response returned instead of balancers and streams (including anime balancers).
+- Added native Lampac RCH (`/nws` WebSocket, `RchRegistry`, `RchClient` fetches via `/rch/result` with SSRF protection) for `https://rc.bwa.ad`, `https://bwa.ad/rc` (with automatic JS redirect resolution), and self-hosted RCH Lampac servers, with clean thread shutdown on app exit.
+- Improved online plugin probe diagnostics to distinguish blocked direct API responses, authentication/token errors (401/403), network/HTTP errors, and client-only browser `.js` scripts.
+
 ## 1.5 — 12 December 2026
 
 Download movies and shows to SD card (exFAT and FAT32 with size validation), constant volume leveling, TV episode air dates, plus major improvements to torrent metadata reliability, HTTP/HLS streaming compatibility, and Switch audio stability.
