@@ -2,8 +2,9 @@
 
 #include <curl/curl.h>
 
-#include <cstdio>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 #include <strings.h>  // strncasecmp
@@ -30,6 +31,47 @@ static size_t writeCb(char* ptr, size_t size, size_t nmemb, void* userdata)
     size_t n = size * nmemb;
     if (s->size() + n > kMaxBody) return 0;
     s->append(ptr, n);
+    return n;
+}
+
+struct BufWriteCtx
+{
+    std::string* s = nullptr;
+    size_t cap     = kMaxBody;
+};
+
+static size_t bufWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata)
+{
+    auto* c  = (BufWriteCtx*)userdata;
+    size_t n = size * nmemb;
+    if (c->s->size() + n > c->cap) return 0;
+    c->s->append(ptr, n);
+    return n;
+}
+
+static size_t responseHeaderCb(char* buf, size_t size, size_t nitems, void* userdata)
+{
+    size_t n = size * nitems;
+    auto* out = (std::vector<std::pair<std::string, std::string>>*)userdata;
+    if (n >= 5 && strncasecmp(buf, "HTTP/", 5) == 0)
+    {
+        out->clear();
+        return n;
+    }
+    const char* colon = (const char*)std::memchr(buf, ':', n);
+    if (!colon) return n;
+    std::string key(buf, (size_t)(colon - buf));
+    std::string val(colon + 1, n - (size_t)(colon + 1 - buf));
+    auto trim = [](std::string& s) {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+        s = s.substr(a, b - a);
+    };
+    trim(key);
+    trim(val);
+    if (!key.empty()) out->emplace_back(std::move(key), std::move(val));
     return n;
 }
 
@@ -523,13 +565,24 @@ bool request(const std::string& url, const RequestOptions& opt, std::string& res
         hdrs = curl_slist_append(hdrs, ("Content-Type: " + opt.contentType).c_str());
     if (opt.method == "POST" || opt.method == "PUT" || opt.method == "PATCH")
         hdrs = curl_slist_append(hdrs, "Expect:");
+    bool hasCustomUa = false;
     for (const auto& h : opt.headers)
+    {
+        if (h.size() >= 11 && strncasecmp(h.c_str(), "user-agent:", 11) == 0)
+            hasCustomUa = true;
         hdrs = curl_slist_append(hdrs, h.c_str());
+    }
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "NX-torrent-player");
+    if (!hasCustomUa)
+    {
+        const char* ua = opt.userAgent.empty() ? "NX-torrent-player" : opt.userAgent.c_str();
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, ua);
+    }
     if (hdrs)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+    if (opt.autoDecompress)
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 
     if (opt.method == "POST")
     {
@@ -569,8 +622,15 @@ bool request(const std::string& url, const RequestOptions& opt, std::string& res
         curl_easy_setopt(curl, CURLOPT_USERPWD, opt.userPwd.c_str());
     }
 
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    BufWriteCtx writeCtx{ &resp, opt.maxBytes > 0 ? opt.maxBytes : kMaxBody };
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, bufWriteCb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &writeCtx);
+    if (opt.responseHeadersOut)
+    {
+        opt.responseHeadersOut->clear();
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, responseHeaderCb);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, opt.responseHeadersOut);
+    }
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, opt.timeoutSec);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, opt.followLocation ? 1L : 0L);
@@ -586,8 +646,16 @@ bool request(const std::string& url, const RequestOptions& opt, std::string& res
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &s);
         *status = s;
     }
+    if (opt.effectiveUrlOut)
+    {
+        char* eff = nullptr;
+        if (curl_easy_getinfo(curl, CURLINFO_EFFECTIVE_URL, &eff) == CURLE_OK && eff)
+            *opt.effectiveUrlOut = eff;
+    }
 
     // Clear stack/transient pointers on the reused thread-local CURL handle.
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, nullptr);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, nullptr);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, nullptr);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, nullptr);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, nullptr);
@@ -598,6 +666,56 @@ bool request(const std::string& url, const RequestOptions& opt, std::string& res
         err = tlsAwareErr(rc, errbuf);
         return false;
     }
+    return true;
+}
+
+bool connectRaw(const std::string& url, long timeoutSec, void*& outCurl, std::string& err)
+{
+    outCurl = nullptr;
+    if (isStopping())
+    {
+        err = "cancelled";
+        return false;
+    }
+
+    std::string httpUrl = url;
+    if (httpUrl.rfind("wss://", 0) == 0)
+        httpUrl.replace(0, 6, "https://");
+    else if (httpUrl.rfind("ws://", 0) == 0)
+        httpUrl.replace(0, 5, "http://");
+
+    CURL* curl = curl_easy_init();
+    if (!curl)
+    {
+        err = "cannot initialise the network";
+        return false;
+    }
+
+    char errbuf[CURL_ERROR_SIZE] = { 0 };
+    curl_easy_setopt(curl, CURLOPT_URL, httpUrl.c_str());
+    curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
+    // Avoid HTTP/2 ALPN negotiation so HTTP/1.1 WebSocket Upgrade works reliably.
+    curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(curl, CURLOPT_SSL_ENABLE_ALPN, 0L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeoutSec);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    verifyTls(curl, httpUrl);
+    stoppable(curl);
+
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, nullptr);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, nullptr);
+
+    if (rc != CURLE_OK)
+    {
+        err = tlsAwareErr(rc, errbuf);
+        curl_easy_cleanup(curl);
+        return false;
+    }
+
+    outCurl = curl;
     return true;
 }
 

@@ -12,6 +12,7 @@
 #include "http.hpp"
 #include "i18n.hpp"
 #include "lampac_provider.hpp"
+#include "lampac_rch.hpp"
 #include "nx_plugin_provider.hpp"
 #include "online_view.hpp"
 #include "player.hpp"
@@ -198,6 +199,16 @@ bool hasEnabledPlugins()
     return false;
 }
 
+void abortAll()
+{
+    abortLampacRch();
+}
+
+void shutdown()
+{
+    shutdownLampacRch();
+}
+
 const config::OnlinePluginConfig* findPluginConfig(const std::string& id)
 {
     for (const auto& p : config::get().onlinePlugins)
@@ -320,16 +331,18 @@ void probePluginAsync(const std::string& rawUrl, const std::string& token,
         ParsedLampaUrl parsed = parseLampaPluginUrl(trimmed, token);
         LampacProvider lampacProbe("probe", "probe", trimmed, token);
         std::string lampacMsg;
-        if (lampacProbe.testConnection(lampacMsg))
+        LampacTestStatus st = lampacProbe.testConnectionEx(lampacMsg);
+        if (st == LampacTestStatus::Ok)
         {
             if (http::isStopping()) return;
-            res.ok             = true;
-            res.plugin.id      = makePluginId(parsed.baseUrl);
-            res.plugin.name    = hostOfUrl(parsed.baseUrl);
+            std::string effectiveBase = lampacProbe.baseUrl();
+            res.ok                    = true;
+            res.plugin.id             = makePluginId(effectiveBase);
+            res.plugin.name           = hostOfUrl(effectiveBase);
             if (res.plugin.name.empty()) res.plugin.name = "Lampac";
             res.plugin.kind    = "lampac";
-            res.plugin.url     = parsed.baseUrl;
-            res.plugin.token   = parsed.token;
+            res.plugin.url     = effectiveBase;
+            res.plugin.token   = lampacProbe.token();
             res.plugin.enabled = true;
             res.summary        = "Lampa/Lampac (" + lampacMsg + " " + tr("balancers") + ")";
             brls::sync([cb, res]() { cb(res); });
@@ -337,9 +350,17 @@ void probePluginAsync(const std::string& rawUrl, const std::string& token,
         }
         if (http::isStopping()) return;
 
-        if (parsed.looksLikeJsScript)
+        if (st == LampacTestStatus::BlockedDirectApi)
         {
-            res.error = tr("This .js script has no Lampac/BWA server API (client-only browser plugins like online_mod.js are not supported). Use a Lampac/BWA URL (e.g. app.bwa.ad/online.js) or NX Online Plugin.");
+            res.error = tr("This server rejected direct Lampac/BWA API access. Try another Lampac/BWA URL (e.g. https://app.bwa.ad/online.js, https://rc.bwa.ad, or http://IP:9118) or an NX Online Plugin.");
+        }
+        else if (st == LampacTestStatus::NotLampacApi && parsed.looksLikeJsScript)
+        {
+            res.error = tr("This .js script has no Lampac/BWA server API (client-only browser plugins like online_mod.js are not supported). Use a Lampac/BWA URL (e.g. https://app.bwa.ad/online.js, https://rc.bwa.ad, or http://IP:9118) or NX Online Plugin.");
+        }
+        else if (st == LampacTestStatus::AuthError)
+        {
+            res.error = tr("Connection failed: ") + lampacMsg + " (" + tr("check access token") + ")";
         }
         else
         {
@@ -504,6 +525,7 @@ std::string buildEpisodeCallUrl(const BalancerInfo& balancer, const content::Ite
         addP("episode", std::to_string(episode));
     }
     addP("rjson", "true");
+    addP("rchtype", "apk");
     if (cfg && !cfg->token.empty()) addP("token", cfg->token);
     return u;
 }

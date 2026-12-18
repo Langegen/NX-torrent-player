@@ -15,11 +15,24 @@ struct ParsedLampaUrl
     bool looksLikeJsScript = false;
 };
 
+enum class LampacTestStatus
+{
+    Ok,
+    NetworkError,
+    AuthError,
+    HttpError,
+    ApiError,
+    BlockedDirectApi,
+    NotLampacApi,
+};
+
 // Pure helpers (built in offline tests with -DONLINE_NO_UI).
 ParsedLampaUrl parseLampaPluginUrl(const std::string& rawUrl, const std::string& explicitToken = "");
 std::string resolveRelativeUrl(const std::string& baseUrl, const std::string& href);
 std::string ensureLampacParams(const std::string& url, const std::string& token, bool addRjson = true);
 std::string parseExternalIdsKp(const std::string& json);
+std::string extractLampacRedirectBase(const std::string& body, const std::string& currentBase);
+bool isBlockedBwaEventsResponse(const std::string& body);
 
 std::vector<BalancerInfo> parseLampacEventsJson(const std::string& json,
                                                 const std::string& pluginId,
@@ -63,6 +76,7 @@ class LampacProvider : public IOnlineProvider
     bool resolveCall(const std::string& callUrl, OnlineEntry& out, std::string& err) override;
 
     bool testConnection(std::string& summaryMsg) override;
+    LampacTestStatus testConnectionEx(std::string& detailMsg);
 
   private:
     std::string pluginId;
@@ -74,6 +88,12 @@ class LampacProvider : public IOnlineProvider
                               const content::Item& item,
                               const std::string& kpId,
                               int season, int episode) const;
+
+    bool httpGetWithRch(const std::string& url,
+                        std::string& resp,
+                        std::string& err,
+                        long timeoutSec,
+                        long* statusOut);
 };
 
 } // namespace online

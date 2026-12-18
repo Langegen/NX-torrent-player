@@ -8,6 +8,7 @@
 #include <map>
 
 #include "json.hpp"
+#include "lampac_rch.hpp"
 
 #ifndef ONLINE_NO_UI
 #include "http.hpp"
@@ -74,6 +75,48 @@ std::string appendQueryParam(const std::string& url, const std::string& key, con
     char sep = (url.find('?') == std::string::npos) ? '?' : '&';
     return url + sep + key + "=" + pctEncode(val);
 }
+
+#ifndef ONLINE_NO_UI
+std::string setQueryParam(const std::string& url, const std::string& key, const std::string& val)
+{
+    size_t q = url.find('?');
+    if (q == std::string::npos) return url + "?" + key + "=" + pctEncode(val);
+    std::string basePart = url.substr(0, q);
+    std::string query    = url.substr(q + 1);
+    std::string rebuilt;
+    size_t pos = 0;
+    bool found = false;
+    while (pos < query.size())
+    {
+        size_t amp       = query.find('&', pos);
+        std::string part = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+        size_t eq        = part.find('=');
+        std::string k    = (eq == std::string::npos) ? part : part.substr(0, eq);
+        if (k == key)
+        {
+            if (!found)
+            {
+                if (!rebuilt.empty()) rebuilt += '&';
+                rebuilt += key + "=" + pctEncode(val);
+                found = true;
+            }
+        }
+        else if (!part.empty())
+        {
+            if (!rebuilt.empty()) rebuilt += '&';
+            rebuilt += part;
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    if (!found)
+    {
+        if (!rebuilt.empty()) rebuilt += '&';
+        rebuilt += key + "=" + pctEncode(val);
+    }
+    return basePart + "?" + rebuilt;
+}
+#endif
 
 int readIntOrStr(const std::string& obj, const char* key, int dflt = 0)
 {
@@ -345,6 +388,63 @@ std::string parseExternalIdsKp(const std::string& body)
     return "";
 }
 
+std::string extractLampacRedirectBase(const std::string& body, const std::string& currentBase)
+{
+    if (body.empty() || body.size() > 32u * 1024u) return "";
+    std::string trimmed = trimStr(body);
+    if (!trimmed.empty() && (trimmed.front() == '{' || trimmed.front() == '[')) return "";
+
+    std::string curLow = toLowerStr(trimStr(currentBase));
+    while (!curLow.empty() && curLow.back() == '/') curLow.pop_back();
+
+    size_t pos = 0;
+    while (pos < body.size())
+    {
+        size_t h1 = body.find("https://", pos);
+        size_t h2 = body.find("http://", pos);
+        size_t u0 = std::min(h1, h2);
+        if (u0 == std::string::npos) break;
+
+        size_t u1 = u0;
+        while (u1 < body.size())
+        {
+            char c = body[u1];
+            if (c == '"' || c == '\'' || c == ',' || c == ')' || c == ']' || c == ';' ||
+                std::isspace((unsigned char)c))
+                break;
+            u1++;
+        }
+
+        std::string candidate = body.substr(u0, u1 - u0);
+        std::string candLow   = toLowerStr(candidate);
+        size_t q              = candLow.find('?');
+        std::string candPath  = (q == std::string::npos) ? candLow : candLow.substr(0, q);
+        bool looksLikeOnline =
+            (candPath.find("/online/js") != std::string::npos) ||
+            (candPath.size() >= 10 && candPath.compare(candPath.size() - 10, 10, "/online.js") == 0);
+
+        if (looksLikeOnline)
+        {
+            ParsedLampaUrl parsed = parseLampaPluginUrl(candidate);
+            std::string baseLow   = toLowerStr(parsed.baseUrl);
+            if (!parsed.baseUrl.empty() && baseLow != curLow)
+                return parsed.baseUrl;
+        }
+        pos = u1 + 1;
+    }
+    return "";
+}
+
+bool isBlockedBwaEventsResponse(const std::string& body)
+{
+    std::string t = trimStr(body);
+    if (t.empty() || t.front() != '{') return false;
+    if (json::objects(t, "streams").empty()) return false;
+    return json::objects(t, "balansers").empty() &&
+           json::objects(t, "data").empty() &&
+           json::objects(t, "results").empty();
+}
+
 std::vector<BalancerInfo> parseLampacEventsJson(const std::string& body,
                                                 const std::string& pluginId,
                                                 const std::string& baseUrl,
@@ -408,6 +508,11 @@ PageResult parseLampacPageJson(const std::string& body,
         json::objects(body, "streams").empty())
     {
         res.error = err;
+        return res;
+    }
+    if (parseLampacRchChallenge(body).isRch)
+    {
+        res.error = "Server requires Lampac RCH connection";
         return res;
     }
 
@@ -643,6 +748,7 @@ std::string LampacProvider::buildQueryUrl(const std::string& endpointOrUrl,
     std::string orig = !item.originalTitle.empty() ? item.originalTitle : item.englishTitle;
     if (!orig.empty()) u = appendQueryParam(u, "original_title", orig);
     if (!item.year.empty()) u = appendQueryParam(u, "year", item.year);
+    if (!item.originalLanguage.empty()) u = appendQueryParam(u, "original_language", item.originalLanguage);
     u = appendQueryParam(u, "serial", item.isSeries() ? "1" : "0");
     if (item.isSeries() && season > 0)
     {
@@ -654,6 +760,7 @@ std::string LampacProvider::buildQueryUrl(const std::string& endpointOrUrl,
             u = appendQueryParam(u, "episode", std::to_string(episode));
         }
     }
+    u = appendQueryParam(u, "rchtype", "apk");
     return ensureLampacParams(u, tok, true);
 }
 
@@ -674,6 +781,56 @@ std::string LampacProvider::fetchKpId(const content::Item& item)
     return parseExternalIdsKp(resp);
 }
 
+bool LampacProvider::httpGetWithRch(const std::string& url,
+                                    std::string& resp,
+                                    std::string& err,
+                                    long timeoutSec,
+                                    long* statusOut)
+{
+    std::string baseUrl = appendQueryParam(url, "rchtype", "apk");
+    std::string reqUrl  = baseUrl;
+    std::string cid     = currentLampacRchId(base);
+    if (!cid.empty()) reqUrl = setQueryParam(reqUrl, "nws_id", cid);
+
+    long status = 0;
+    if (!http::get(reqUrl, resp, err, "Accept: application/json", timeoutSec, &status))
+    {
+        if (statusOut) *statusOut = status;
+        return false;
+    }
+    if (status >= 200 && status < 300)
+    {
+        LampacRchChallenge ch = parseLampacRchChallenge(resp);
+        if (ch.isRch)
+        {
+            std::string rchErr;
+            std::string newCid;
+            if (!ensureLampacRchConnected(base, ch.nwsUrl, newCid, rchErr))
+            {
+                err = "RCH: " + rchErr;
+                if (statusOut) *statusOut = status;
+                return false;
+            }
+            reqUrl = setQueryParam(baseUrl, "nws_id", newCid);
+            resp.clear();
+            status = 0;
+            if (!http::get(reqUrl, resp, err, "Accept: application/json", timeoutSec, &status))
+            {
+                if (statusOut) *statusOut = status;
+                return false;
+            }
+            if (status >= 200 && status < 300 && parseLampacRchChallenge(resp).isRch)
+            {
+                err = "RCH: challenge persisted after registration";
+                if (statusOut) *statusOut = status;
+                return false;
+            }
+        }
+    }
+    if (statusOut) *statusOut = status;
+    return true;
+}
+
 bool LampacProvider::discover(const content::Item& item, const std::string& kpId,
                               std::vector<BalancerInfo>& out, std::string& err)
 {
@@ -682,10 +839,11 @@ bool LampacProvider::discover(const content::Item& item, const std::string& kpId
 
     std::string u = buildQueryUrl("/lite/events", item, kpId, 0, 0);
     u = appendQueryParam(u, "life", "true");
+    u = appendQueryParam(u, "rchtype", "apk");
 
     std::string resp;
     long status = 0;
-    if (!http::get(u, resp, err, "Accept: application/json", 15, &status)) return false;
+    if (!httpGetWithRch(u, resp, err, 15, &status)) return false;
     if (status < 200 || status >= 300)
     {
         err = "HTTP " + std::to_string(status);
@@ -716,7 +874,7 @@ PageResult LampacProvider::fetch(const BalancerInfo& balancer, const std::string
 
     std::string resp, err;
     long status = 0;
-    if (!http::get(target, resp, err, "Accept: application/json", 25, &status))
+    if (!httpGetWithRch(target, resp, err, 25, &status))
     {
         pr.error = err;
         return pr;
@@ -736,7 +894,7 @@ bool LampacProvider::resolveCall(const std::string& callUrl, OnlineEntry& out, s
 
     std::string resp;
     long status = 0;
-    if (!http::get(target, resp, err, "Accept: application/json", 25, &status)) return false;
+    if (!httpGetWithRch(target, resp, err, 25, &status)) return false;
     if (status < 200 || status >= 300)
     {
         err = "HTTP " + std::to_string(status);
@@ -751,37 +909,120 @@ bool LampacProvider::resolveCall(const std::string& callUrl, OnlineEntry& out, s
     return true;
 }
 
-bool LampacProvider::testConnection(std::string& summaryMsg)
+LampacTestStatus LampacProvider::testConnectionEx(std::string& detailMsg)
 {
-    if (base.empty()) { summaryMsg = "Invalid URL"; return false; }
-    std::string u = base + "/lite/events?id=550&imdb_id=tt0137523&title=Fight%20Club&year=1999&serial=0&rjson=true";
-    if (!tok.empty()) u += "&token=" + pctEncode(tok);
+    detailMsg.clear();
+    if (base.empty())
+    {
+        detailMsg = "Invalid URL";
+        return LampacTestStatus::NotLampacApi;
+    }
+
+    auto makeEventsUrl = [&](const std::string& b) {
+        std::string u = b + "/lite/events?id=550&imdb_id=tt0137523&title=Fight%20Club&year=1999&serial=0&rjson=true&rchtype=apk";
+        if (!tok.empty()) u += "&token=" + pctEncode(tok);
+        std::string cid = currentLampacRchId(b);
+        if (!cid.empty()) u = setQueryParam(u, "nws_id", cid);
+        return u;
+    };
+
+    auto mapHttpStatus = [&](long st) {
+        detailMsg = "HTTP " + std::to_string(st);
+        if (st == 401 || st == 403) return LampacTestStatus::AuthError;
+        if (st == 404) return LampacTestStatus::NotLampacApi;
+        return LampacTestStatus::HttpError;
+    };
 
     std::string resp, err;
     long status = 0;
-    if (!http::get(u, resp, err, "Accept: application/json", 12, &status))
+    if (!http::get(makeEventsUrl(base), resp, err, "Accept: application/json", 12, &status))
     {
-        summaryMsg = err;
-        return false;
+        detailMsg = err;
+        return LampacTestStatus::NetworkError;
     }
     if (status < 200 || status >= 300)
-    {
-        summaryMsg = "HTTP " + std::to_string(status);
-        return false;
-    }
+        return mapHttpStatus(status);
+
     auto balancers = parseLampacEventsJson(resp, pluginId, base, tok);
+
     if (balancers.empty())
     {
-        std::string apiErr = json::str(resp, "error");
-        summaryMsg = apiErr.empty() ? "No balancers returned" : apiErr;
-        return false;
+        std::string redirBase = extractLampacRedirectBase(resp, base);
+        if (!redirBase.empty())
+        {
+            base = redirBase;
+            resp.clear();
+            err.clear();
+            status = 0;
+            if (!http::get(makeEventsUrl(base), resp, err, "Accept: application/json", 12, &status))
+            {
+                detailMsg = err;
+                return LampacTestStatus::NetworkError;
+            }
+            if (status < 200 || status >= 300)
+                return mapHttpStatus(status);
+            balancers = parseLampacEventsJson(resp, pluginId, base, tok);
+        }
     }
-    summaryMsg = std::to_string(balancers.size());
-    return true;
+
+    if (balancers.empty())
+    {
+        LampacRchChallenge ch = parseLampacRchChallenge(resp);
+        if (ch.isRch)
+        {
+            std::string cid, rchErr;
+            if (!ensureLampacRchConnected(base, ch.nwsUrl, cid, rchErr))
+            {
+                detailMsg = "RCH: " + rchErr;
+                return LampacTestStatus::NetworkError;
+            }
+            resp.clear();
+            err.clear();
+            status = 0;
+            if (!http::get(makeEventsUrl(base), resp, err, "Accept: application/json", 12, &status))
+            {
+                detailMsg = err;
+                return LampacTestStatus::NetworkError;
+            }
+            if (status < 200 || status >= 300)
+                return mapHttpStatus(status);
+            balancers = parseLampacEventsJson(resp, pluginId, base, tok);
+        }
+    }
+
+    if (balancers.empty())
+    {
+        if (isBlockedBwaEventsResponse(resp))
+        {
+            detailMsg = "Server blocked direct Lampac/BWA API access";
+            return LampacTestStatus::BlockedDirectApi;
+        }
+        std::string apiErr = json::str(resp, "error");
+        if (!apiErr.empty())
+        {
+            detailMsg = apiErr;
+            return LampacTestStatus::ApiError;
+        }
+        detailMsg = "No balancers returned";
+        return LampacTestStatus::NotLampacApi;
+    }
+
+    detailMsg = std::to_string(balancers.size());
+    return LampacTestStatus::Ok;
+}
+
+bool LampacProvider::testConnection(std::string& summaryMsg)
+{
+    return testConnectionEx(summaryMsg) == LampacTestStatus::Ok;
 }
 
 #else
 
+bool LampacProvider::httpGetWithRch(const std::string&, std::string&, std::string& err, long, long*)
+{
+    err = "ONLINE_NO_UI";
+    return false;
+}
 std::string LampacProvider::fetchKpId(const content::Item&) { return ""; }
 bool LampacProvider::discover(const content::Item&, const std::string&, std::vector<BalancerInfo>&, std::string& err)
 {
@@ -796,6 +1037,11 @@ bool LampacProvider::resolveCall(const std::string&, OnlineEntry&, std::string& 
 {
     err = "ONLINE_NO_UI";
     return false;
+}
+LampacTestStatus LampacProvider::testConnectionEx(std::string& detailMsg)
+{
+    detailMsg = "ONLINE_NO_UI";
+    return LampacTestStatus::NotLampacApi;
 }
 bool LampacProvider::testConnection(std::string& summaryMsg)
 {
