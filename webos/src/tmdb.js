@@ -1,18 +1,28 @@
 import { storage } from './storage.js';
 
+const DEFAULT_PROXY_URL = 'https://nx-tmdb-proxy.langegen.workers.dev';
+
 /**
  * TMDB API client for webOS with proxy support and catalog discovery.
  */
 export class TmdbClient {
-  getBaseUrl() {
+  getProxyBase() {
     const cfg = storage.config;
-    if (cfg.tmdbProxyEnabled && cfg.tmdbProxyUrl) {
-      return cfg.tmdbProxyUrl.replace(/\/+$/, '') + '/3';
-    }
+    if (!cfg.tmdbProxyEnabled) return '';
+    let base = (cfg.tmdbProxyUrl || DEFAULT_PROXY_URL).trim().replace(/\/+$/, '');
+    if (base.endsWith('/3')) base = base.slice(0, -2);
+    return base;
+  }
+
+  getBaseUrl() {
+    const proxy = this.getProxyBase();
+    if (proxy) return `${proxy}/3`;
     return 'https://api.themoviedb.org/3';
   }
 
   getImageBaseUrl() {
+    const proxy = this.getProxyBase();
+    if (proxy) return `${proxy}/t/p`;
     return 'https://image.tmdb.org/t/p';
   }
 

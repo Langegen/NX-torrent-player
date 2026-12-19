@@ -456,7 +456,7 @@ void load()
     cfg.jackettSetupAsked = readBool(body, "jackettSetupAsked", cfg.jackettSetupAsked);
     cfg.torrServerUrl = readStr(body, "torrServerUrl", cfg.torrServerUrl);
     cfg.proxyUrl      = readStr(body, "proxyUrl", cfg.proxyUrl);
-    if (!cfg.proxyUrl.empty() && (cfg.proxyUrl.find("tmdb") != std::string::npos || cfg.proxyUrl.find("/3") != std::string::npos || cfg.proxyUrl.find("rootu.top") != std::string::npos))
+    if (!cfg.proxyUrl.empty() && (cfg.proxyUrl.find("tmdb") != std::string::npos || cfg.proxyUrl.find("/3") != std::string::npos || cfg.proxyUrl.find("rootu.top") != std::string::npos || cfg.proxyUrl.find("workers.dev") != std::string::npos))
     {
         cfg.proxyUrl.clear();
     }

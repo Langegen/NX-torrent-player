@@ -1,6 +1,18 @@
 name = "nx-tmdb-proxy"
 main = "worker.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-12-19"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.1
+invocation_logs = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05
 
 # Optional: define custom TMDB API key if you want to override the default
 # [vars]

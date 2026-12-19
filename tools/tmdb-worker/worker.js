@@ -37,7 +37,7 @@ export default {
           {
             status: "ok",
             service: "NX-torrent-player TMDB Proxy",
-            version: "1.5.1",
+            version: "1.6",
             endpoints: {
               api: "/3/{endpoint}",
               images: "/t/p/{size}/{path}",
@@ -64,7 +64,7 @@ export default {
         const imageResponse = await fetch(targetUrl, {
           headers: {
             "User-Agent": "NX-torrent-player",
-            Accept: "image/*",
+            Accept: "image/jpeg, image/png, image/*;q=0.8",
           },
           cf: {
             cacheEverything: true,
@@ -74,7 +74,10 @@ export default {
 
         const headers = new Headers(imageResponse.headers);
         Object.entries(CORS_HEADERS).forEach(([k, v]) => headers.set(k, v));
-        headers.set("Cache-Control", "public, max-age=604800, immutable");
+        headers.set(
+          "Cache-Control",
+          imageResponse.ok ? "public, max-age=604800, immutable" : "no-store"
+        );
 
         return new Response(imageResponse.body, {
           status: imageResponse.status,
@@ -82,6 +85,7 @@ export default {
           headers: headers,
         });
       } catch (err) {
+        console.error(JSON.stringify({ event: "tmdb_image_error", path: pathname, error: err.message }));
         return new Response(JSON.stringify({ error: "Failed to fetch image: " + err.message }), {
           status: 502,
           headers: { "Content-Type": "application/json", ...CORS_HEADERS },
@@ -110,9 +114,13 @@ export default {
         targetUrl.searchParams.set("api_key", activeKey);
       }
 
-      const reqHeaders = new Headers(request.headers);
+      const reqHeaders = new Headers();
       reqHeaders.set("User-Agent", "NX-torrent-player");
-      reqHeaders.delete("Host");
+      reqHeaders.set("Accept", "application/json");
+      const auth = request.headers.get("Authorization");
+      if (auth) reqHeaders.set("Authorization", auth);
+      const contentType = request.headers.get("Content-Type");
+      if (contentType) reqHeaders.set("Content-Type", contentType);
 
       // Caching TTL: lists/trending 1h, details 24h, search 15min
       let cacheTtl = 3600;
@@ -135,7 +143,7 @@ export default {
 
         const respHeaders = new Headers(apiResponse.headers);
         Object.entries(CORS_HEADERS).forEach(([k, v]) => respHeaders.set(k, v));
-        respHeaders.set("Cache-Control", `public, max-age=${cacheTtl}`);
+        respHeaders.set("Cache-Control", apiResponse.ok ? `public, max-age=${cacheTtl}` : "no-store");
 
         return new Response(apiResponse.body, {
           status: apiResponse.status,
@@ -143,6 +151,7 @@ export default {
           headers: respHeaders,
         });
       } catch (err) {
+        console.error(JSON.stringify({ event: "tmdb_api_error", path: pathname, error: err.message }));
         return new Response(
           JSON.stringify({
             status_code: 502,

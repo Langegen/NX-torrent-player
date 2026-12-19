@@ -4,6 +4,7 @@
 #include "platform_ui.hpp"
 #include "stremio.hpp"  // fetchPosterAsync / fetchHqArtAsync: the shared art cache
 #include "theme.hpp"
+#include "tmdb.hpp"
 #include "workers.hpp"
 
 #include <borealis/core/cache_helper.hpp>  // TextureCache
@@ -381,6 +382,9 @@ void attachArt(brls::Image* img, const std::string& id, const std::string& url,
         return;
     }
     if (id.empty() || url.empty()) return;
+    std::string effectiveUrl = url;
+    if (effectiveUrl.find("tmdb-img.rootu.top") != std::string::npos)
+        effectiveUrl = tmdb::rewriteLegacyImageUrl(effectiveUrl, tmdb::settings().imageBase);
     // The file is decoded off the UI thread: a screen of cards decoded a few
     // dozen JPEGs (a w1280 backdrop is 3.6 MB of pixels) in a single frame.
     auto done = [img, alive](std::string path) {
@@ -388,9 +392,9 @@ void attachArt(brls::Image* img, const std::string& id, const std::string& url,
         loadImageAsync(img, path, alive);
     };
     if (hq)
-        stremio::fetchHqArtAsync(id, url, done);
+        stremio::fetchHqArtAsync(id, effectiveUrl, done);
     else
-        stremio::fetchPosterAsync(id, url, done);
+        stremio::fetchPosterAsync(id, effectiveUrl, done);
 }
 
 brls::Label* heading(const std::string& text, float inset)
