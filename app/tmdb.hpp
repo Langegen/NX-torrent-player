@@ -51,6 +51,9 @@ std::string cacheKey(const std::string& url);
 std::string imageUrl(const std::string& imageBase, const char* size,
                      const std::string& path);
 
+// Rewrites persisted legacy proxy image URLs (dead rootu.top) onto imageBase.
+std::string rewriteLegacyImageUrl(const std::string& url, const std::string& imageBase);
+
 // TMDB's own error text from an error body ("Invalid API key: ..."), or "".
 std::string errorMessage(const std::string& body);
 

@@ -179,6 +179,12 @@ static void test_urls()
     CHECK(tmdb::imageUrl(IMG, "w185", "/a.jpg") == "https://image.tmdb.org/t/p/w185/a.jpg");
     CHECK(tmdb::imageUrl(IMG, "w185", "").empty());
     CHECK(tmdb::imageUrl(IMG, "w185", "null").empty());
+    CHECK(tmdb::rewriteLegacyImageUrl("http://tmdb-img.rootu.top/t/p/w185/abc.jpg", IMG) ==
+          "https://image.tmdb.org/t/p/w185/abc.jpg");
+    CHECK(tmdb::rewriteLegacyImageUrl("https://tmdb-img.rootu.top/t/p/w342/def.jpg", IMG) ==
+          "https://image.tmdb.org/t/p/w342/def.jpg");
+    CHECK(tmdb::rewriteLegacyImageUrl("https://example.com/poster.jpg", IMG) ==
+          "https://example.com/poster.jpg");
     std::printf("      PASSED\n");
 }
 

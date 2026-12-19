@@ -33,6 +33,7 @@
 #define TMDB_PROXY_URL ""
 #endif
 static const char* const kDefaultApiKey = "8cf43ad9c085135b9479ad5cf6bbcbda";
+static const char* const kDefaultProxyUrl = "https://nx-tmdb-proxy.langegen.workers.dev";
 
 namespace tmdb
 {
@@ -101,6 +102,27 @@ std::string imageUrl(const std::string& imageBase, const char* size,
     std::string base = imageBase;
     while (!base.empty() && base.back() == '/') base.pop_back();
     return base + "/" + size + (path[0] == '/' ? "" : "/") + path;
+}
+
+std::string rewriteLegacyImageUrl(const std::string& url, const std::string& imageBase)
+{
+    if (imageBase.empty()) return url;
+    static const char* const kPrefixes[] = {
+        "http://tmdb-img.rootu.top/t/p",
+        "https://tmdb-img.rootu.top/t/p",
+    };
+    for (const char* prefix : kPrefixes)
+    {
+        const size_t len = std::char_traits<char>::length(prefix);
+        if (url.compare(0, len, prefix) == 0 &&
+            (url.size() == len || url[len] == '/'))
+        {
+            std::string base = imageBase;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            return base + url.substr(len);
+        }
+    }
+    return url;
 }
 
 std::string errorMessage(const std::string& body)
@@ -630,31 +652,18 @@ Settings settings()
     if (c.tmdbProxyEnabled)
     {
         std::string p = c.tmdbProxyUrl;
+        if (p.empty()) p = std::string(TMDB_PROXY_URL);
+        if (p.empty()) p = std::string(kDefaultProxyUrl);
         while (!p.empty() && p.back() == '/') p.pop_back();
-        if (!p.empty())
+        if (p.size() >= 2 && p.substr(p.size() - 2) == "/3")
         {
-            if (p.size() >= 2 && p.substr(p.size() - 2) == "/3")
-            {
-                s.apiBase = p;
-                s.imageBase = p.substr(0, p.size() - 2) + "/t/p";
-            }
-            else
-            {
-                s.apiBase = p + "/3";
-                s.imageBase = p + "/t/p";
-            }
-        }
-        else if (std::string(TMDB_PROXY_URL).size() > 0)
-        {
-            std::string bp = TMDB_PROXY_URL;
-            while (!bp.empty() && bp.back() == '/') bp.pop_back();
-            s.apiBase = bp + "/3";
-            s.imageBase = bp + "/t/p";
+            s.apiBase = p;
+            s.imageBase = p.substr(0, p.size() - 2) + "/t/p";
         }
         else
         {
-            s.apiBase = "http://tmdb-api.rootu.top/3";
-            s.imageBase = "http://tmdb-img.rootu.top/t/p";
+            s.apiBase = p + "/3";
+            s.imageBase = p + "/t/p";
         }
     }
     if (!c.tmdbApiUrl.empty()) s.apiBase = c.tmdbApiUrl;

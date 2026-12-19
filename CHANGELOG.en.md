@@ -6,6 +6,17 @@ The text under a version heading is the GitHub release description, which the
 app also shows in About → View changelog. So a section holds plain text and
 lists only, no headings or emphasis.
 
+## 1.6 — 19 December 2026
+
+Switched the built-in TMDB proxy from the offline `rootu.top` server to a dedicated Cloudflare Worker, added automatic migration for persisted legacy poster URLs, and enabled default TMDB proxying in webOS.
+
+TMDB Proxy & Catalog
+- Replaced the defunct `rootu.top` built-in TMDB proxy default with a dedicated Cloudflare Worker (`https://nx-tmdb-proxy.langegen.workers.dev`) across Switch, Android, PC, and webOS builds.
+- Automatically rewrites persisted legacy `tmdb-img.rootu.top` poster/backdrop URLs in bookmarks and history to the active TMDB image base.
+- Enabled default TMDB proxy fallback for both API (`/3/*`) and artwork (`/t/p/*`) in the webOS client.
+- Hardened `tools/tmdb-worker/worker.js` with JPEG/PNG `Accept` preference for Switch `stb_image` compatibility, clean upstream header forwarding, `no-store` on error responses, and structured JSON error logging.
+- Guarded the general HTTP proxy setting against accidental `workers.dev` URLs.
+
 ## 1.5.1 — 18 December 2026
 
 Fix for BWA online plugin (`app.bwa.ad/online.js`), native Lampac RCH (`/nws`) protocol support, and clearer online plugin connection error reporting.
