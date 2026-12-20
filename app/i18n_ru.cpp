@@ -766,6 +766,26 @@ const Pair kRu[] = {
     { "empty answer", "пустой ответ" },
     { "Clear TMDB cache", "Очистить кэш TMDB" },
     { "TMDB cache cleared.", "Кэш TMDB очищен." },
+    { "Catalog", "Каталог" },
+    { "Catalog source", "Источник каталога" },
+    { "Kinopoisk (RU)", "Кинопоиск (РФ)" },
+    { "Built-in (auto)", "Встроенный (авто)" },
+    { "Kinopoisk API key", "Ключ API Кинопоиска" },
+    { "Kinopoisk API address", "Адрес API Кинопоиска" },
+    { "Free key at kinopoiskapiunofficial.tech", "Бесплатный ключ на kinopoiskapiunofficial.tech" },
+    { "Not set", "Не задан" },
+    { "Enter the Kinopoisk API key first.", "Сначала введите ключ API Кинопоиска." },
+    { "The catalog needs a Kinopoisk API key", "Для каталога нужен ключ API Кинопоиска" },
+    { "Get a free API key at kinopoiskapiunofficial.tech and enter it in Options -> Network.",
+      "Получите бесплатный ключ на kinopoiskapiunofficial.tech и введите его в Настройки -> Сеть." },
+    { "Clear catalog cache", "Очистить кэш каталога" },
+    { "Catalog cache cleared.", "Кэш каталога очищен." },
+    { "Choose TMDB (built-in auto-fallback proxy: rootu.top / Cloudflare Worker) "
+      "or Kinopoisk (works directly in Russia with a free key from "
+      "kinopoiskapiunofficial.tech). Changes apply when you reopen the Home tab.",
+      "Выберите TMDB (встроенный прокси с автопереключением: rootu.top / Cloudflare Worker) "
+      "или Кинопоиск (работает в РФ напрямую с бесплатным ключом с "
+      "kinopoiskapiunofficial.tech). Изменения применятся при повторном открытии «Главной»." },
 
     // ---- updater ------------------------------------------------------------
     { "unknown install path", "путь установки неизвестен" },

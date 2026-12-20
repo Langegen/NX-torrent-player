@@ -12,6 +12,7 @@
 
 #include "http.hpp"
 #include "json.hpp"
+#include "kinopoisk.hpp"
 #include "tmdb.hpp"
 
 #define CHECK(cond)                                                          \
@@ -185,6 +186,16 @@ static void test_urls()
           "https://image.tmdb.org/t/p/w342/def.jpg");
     CHECK(tmdb::rewriteLegacyImageUrl("https://example.com/poster.jpg", IMG) ==
           "https://example.com/poster.jpg");
+
+    auto fbRootu = tmdb::imageFallbackUrls("http://tmdb-img.rootu.top/t/p/w185/abc.jpg");
+    CHECK(fbRootu.size() == 2);
+    CHECK(fbRootu[0] == "https://imagetmdb.cub.black/t/p/w185/abc.jpg");
+    CHECK(fbRootu[1] == "https://nx-tmdb-proxy.langegen.workers.dev/t/p/w185/abc.jpg");
+    auto fbWorker = tmdb::imageFallbackUrls("https://nx-tmdb-proxy.langegen.workers.dev/t/p/w342/x.jpg");
+    CHECK(fbWorker.size() == 2);
+    CHECK(fbWorker[0] == "http://tmdb-img.rootu.top/t/p/w342/x.jpg");
+    CHECK(fbWorker[1] == "https://imagetmdb.cub.black/t/p/w342/x.jpg");
+    CHECK(tmdb::imageFallbackUrls("https://example.com/poster.jpg").empty());
     std::printf("      PASSED\n");
 }
 
@@ -474,6 +485,93 @@ static void test_episode_air_dates()
     std::printf("      PASSED\n");
 }
 
+static void test_kinopoisk()
+{
+    std::printf("[10/10] Kinopoisk client: URLs, lists, anime, details, seasons, staff, errors...\n");
+
+    auto liveGenres = kinopoisk::parseFiltersGenres(R"J({"genres":[{"id":2,"genre":"Драма"},{"id":24,"genre":"Аниме"},{"id":13,"genre":"Комедия"}]})J");
+    CHECK(liveGenres.size() == 3);
+    CHECK(kinopoisk::tmdbGenreToKp(18, liveGenres) == 2);
+    CHECK(kinopoisk::tmdbGenreToKp(-16, liveGenres) == 24);
+    CHECK(kinopoisk::tmdbGenreToKp(28, liveGenres) == 11);  // fallback static map
+
+    const std::string base = "https://kinopoiskapiunofficial.tech";
+    CHECK(kinopoisk::listUrl(base, tmdb::ListQuery{ "/trending/all/week", {}, -1 }, 2, liveGenres) ==
+          "https://kinopoiskapiunofficial.tech/api/v2.2/films/collections?type=TOP_POPULAR_ALL&page=2");
+    CHECK(kinopoisk::listUrl(base, tmdb::ListQuery{ "/movie/top_rated", {}, 0 }, 1, liveGenres) ==
+          "https://kinopoiskapiunofficial.tech/api/v2.2/films/collections?type=TOP_250_MOVIES&page=1");
+    CHECK(kinopoisk::listUrl(base, tmdb::searchQuery("Матрица", 0, 1999), 1, liveGenres).find("keyword=%D0%9C") != std::string::npos);
+    CHECK(kinopoisk::listUrl(base, tmdb::searchQuery("Матрица", 0, 1999), 1, liveGenres).find("&type=FILM&order=NUM_VOTE&yearFrom=1999&yearTo=1999&page=1") != std::string::npos);
+
+    tmdb::Discover ad;
+    ad.kind = content::Kind::Series;
+    ad.anime = true;
+    ad.yearFrom = 2020;
+    ad.yearTo = 2025;
+    ad.sort = tmdb::Discover::Sort::Rating;
+    CHECK(kinopoisk::listUrl(base, tmdb::discoverQuery(ad), 3, liveGenres) ==
+          "https://kinopoiskapiunofficial.tech/api/v2.2/films?type=TV_SERIES&genres=24&yearFrom=2020&yearTo=2025&order=RATING&page=3");
+
+    const char* kKpList = R"J({"total":2,"totalPages":5,"items":[
+      {"kinopoiskId":301,"imdbId":"tt0133093","nameRu":"Матрица","nameOriginal":"The Matrix","year":1999,"ratingKinopoisk":8.5,"type":"FILM",
+       "posterUrl":"https://kp/301.jpg","posterUrlPreview":"https://kp/small/301.jpg","coverUrl":"https://kp/cover/301.jpg",
+       "genres":[{"genre":"фантастика"},{"genre":"боевик"}],"countries":[{"country":"США"}]},
+      {"kinopoiskId":456,"nameRu":"Атака титанов","nameOriginal":"Shingeki no Kyojin","year":2013,"ratingImdb":9.1,"type":"TV_SERIES",
+       "posterUrl":"https://kp/456.jpg","genres":[{"genre":"аниме"}],"countries":[{"country":"Япония"}]}
+    ]})J";
+    int tp = 0;
+    auto items = kinopoisk::parseList(kKpList, -1, tp);
+    CHECK(tp == 5 && items.size() == 2);
+    CHECK(items[0].kpId == 301 && content::isKpSyntheticId(items[0].tmdbId));
+    CHECK(content::kpIdFromSynthetic(items[0].tmdbId) == 301);
+    CHECK(items[0].key() == "kp_movie_301" && items[0].imdbId == "tt0133093");
+    CHECK(items[0].posterUrl == "https://kp/small/301.jpg" && items[0].posterUrlLarge == "https://kp/301.jpg");
+    CHECK(items[0].backdropUrl == "https://kp/cover/301.jpg");
+    CHECK(items[0].rating > 8.4 && items[0].rating < 8.6);
+    CHECK(!tmdb::isAnime(items[0]));
+    CHECK(items[1].isSeries() && items[1].key() == "kp_tv_456");
+    CHECK(tmdb::isAnime(items[1]));
+
+    const char* kKpFilm = R"J({"kinopoiskId":777,"imdbId":"tt0903747","nameRu":"Во все тяжкие","nameOriginal":"Breaking Bad",
+      "year":2008,"filmLength":47,"ratingKinopoisk":8.9,"type":"TV_SERIES","serial":true,"completed":true,
+      "description":"Учитель химии...","posterUrl":"https://kp/777.jpg","posterUrlPreview":"https://kp/s/777.jpg",
+      "genres":[{"genre":"криминал"},{"genre":"драма"}]})J";
+    const char* kKpStaff = R"J([
+      {"staffId":10,"nameRu":"Винс Гиллиган","professionKey":"DIRECTOR","posterUrl":"https://kp/p/10.jpg"},
+      {"staffId":20,"nameRu":"Брайан Крэнстон","description":"Уолтер Уайт","professionKey":"ACTOR","posterUrl":"https://kp/p/20.jpg"}
+    ])J";
+    const char* kKpSim = R"J({"total":1,"items":[{"kinopoiskId":888,"nameRu":"Лучше звоните Солу","posterUrlPreview":"https://kp/s/888.jpg"}]})J";
+    const char* kKpSeasons = R"J({"total":1,"items":[{"number":1,"episodes":[
+      {"seasonNumber":1,"episodeNumber":1,"nameRu":"Пилот","nameEn":"Pilot","synopsis":"S","releaseDate":"2008-01-20"}
+    ]}]})J";
+    content::Details d;
+    CHECK(kinopoisk::parseDetails(kKpFilm, kKpStaff, kKpSim, kKpSeasons, content::Kind::Series, d));
+    CHECK(d.item.kpId == 777 && d.item.seriesStatus == "Ended" && d.item.seasonCount == 1);
+    CHECK(d.directors.size() == 1 && d.directors[0].key() == "kp_person_10");
+    CHECK(d.cast.size() == 1 && d.cast[0].name == "Брайан Крэнстон" && d.cast[0].role == "Уолтер Уайт");
+    CHECK(d.similar.size() == 1 && d.similar[0].kpId == 888 && d.similar[0].isSeries());
+
+    auto eps = kinopoisk::parseSeason(kKpSeasons, 1);
+    CHECK(eps.size() == 1 && eps[0].title == "Пилот" && eps[0].airDate == "2008-01-20");
+    CHECK(eps[0].stremioId(d.item.imdbId) == "tt0903747:1:1");
+
+    const char* kKpPerson = R"J({"personId":20,"films":[
+      {"filmId":777,"nameRu":"Во все тяжкие","rating":"8.9","professionKey":"ACTOR"},
+      {"filmId":999,"nameRu":"Анонс","rating":"95%","professionKey":"ACTOR"},
+      {"filmId":777,"nameRu":"Во все тяжкие","rating":"8.9","professionKey":"ACTOR"},
+      {"filmId":500,"nameRu":"Продюсерский","rating":"7.1","professionKey":"PRODUCER"}
+    ]})J";
+    auto acted = kinopoisk::parsePersonCredits(kKpPerson, false);
+    CHECK(acted.size() == 2 && acted[0].kpId == 777 && acted[1].rating == 0.0);
+    auto directed = kinopoisk::parsePersonCredits(kKpPerson, true);
+    CHECK(directed.size() == 1 && directed[0].kpId == 500);
+
+    CHECK(kinopoisk::errorMessage("", 401).find("invalid API key") != std::string::npos);
+    CHECK(kinopoisk::errorMessage("", 402).find("limit") != std::string::npos);
+    CHECK(kinopoisk::errorMessage(R"J({"message":"Oops"})J", 500) == "Kinopoisk: Oops");
+    std::printf("      PASSED\n");
+}
+
 int main()
 {
     std::printf("=========================================\n");
@@ -489,6 +587,7 @@ int main()
     test_queries();
     test_renderability();
     test_episode_air_dates();
+    test_kinopoisk();
     std::printf("\nALL TESTS PASSED\n");
     return 0;
 }

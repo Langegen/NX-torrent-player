@@ -6,6 +6,20 @@ The text under a version heading is the GitHub release description, which the
 app also shows in About → View changelog. So a section holds plain text and
 lists only, no headings or emphasis.
 
+## 1.7 — 20 December 2026
+
+Automatic failover for built-in TMDB proxies and a new alternative Kinopoisk catalog provider (`kinopoiskapiunofficial.tech`) that works directly in Russia without VPN or Cloudflare.
+
+TMDB Proxy Auto-Failover
+- Built-in TMDB proxy now tries `http://tmdb-api.rootu.top/3` first (direct non-Cloudflare route for Russia) and automatically switches to the Cloudflare Worker (`https://nx-tmdb-proxy.langegen.workers.dev`) on network/HTTP failure, caching the working route for the session.
+- Added automatic poster/artwork mirror fallback (`tmdb-img.rootu.top` -> `imagetmdb.cub.black` -> Cloudflare Worker) whenever a TMDB image fetch fails or returns non-image data.
+
+Alternative Kinopoisk Catalog (RU)
+- Added a Catalog source selector (TMDB / Kinopoisk (RU)) plus Kinopoisk API key and address fields in Options -> Network (`kinopoiskapiunofficial.tech`, free 500 req/day key, directly reachable in Russia).
+- Supports Home collections, Movies, Series, Anime, Search & Discover filters (genres, years, sorting), title details, seasons/episodes, actor/director filmographies, similar titles, and disk response caching.
+- Uses non-colliding synthetic IDs (`kp_movie_*` / `kp_tv_*`) so bookmarks, watch history, cloud sync, Jackett, Stremio, and Lampac/BWA online plugins interoperate cleanly (passing `kinopoisk_id` directly without leaking synthetic IDs into `tmdb_id`).
+- Displays `KP` rating badges on Home hero banners and detail cards for Kinopoisk items.
+
 ## 1.6 — 19 December 2026
 
 Switched the built-in TMDB proxy from the offline `rootu.top` server to a dedicated Cloudflare Worker, added automatic migration for persisted legacy poster URLs, and enabled default TMDB proxying in webOS.

@@ -1360,7 +1360,7 @@ brls::View* networkPane()
            "your local network (Jackett, TorrServer) are always reached directly.")));
 
     auto* thdr = new brls::Header();
-    thdr->setTitle("TMDB");
+    thdr->setTitle(tr("Catalog"));
     list->addView(thdr);
 
     auto maskKey = [](const std::string& k) -> std::string {
@@ -1368,6 +1368,43 @@ brls::View* networkPane()
         if (k.size() <= 8) return "********";
         return k.substr(0, 4) + "..." + k.substr(k.size() - 4);
     };
+
+    auto* tmdbUrl = new brls::DetailCell();
+    tmdbUrl->setText(tr("API address"));
+
+    auto updateApiDetail = [tmdbUrl]() {
+        if (config::get().catalogSource == "kinopoisk")
+        {
+            std::string b = config::get().kpApiUrl;
+            while (!b.empty() && (b.back() == '/' || b.back() == ' ')) b.pop_back();
+            if (b.empty()) b = "kinopoiskapiunofficial.tech";
+            size_t s = b.find("://");
+            if (s != std::string::npos) b.erase(0, s + 3);
+            tmdbUrl->setDetailText(b);
+            return;
+        }
+        // What tmdb:: will actually call, shorn of the scheme and the "/3".
+        std::string base = tmdb::settings().apiBase;
+        size_t s = base.find("://");
+        if (s != std::string::npos) base.erase(0, s + 3);
+        if (base.size() >= 2 && base.compare(base.size() - 2, 2, "/3") == 0)
+            base.resize(base.size() - 2);
+        tmdbUrl->setDetailText(base);
+    };
+
+    auto* catSource = new brls::SelectorCell();
+    catSource->init(
+        tr("Catalog source"),
+        { "TMDB", tr("Kinopoisk (RU)") },
+        cfg.catalogSource == "kinopoisk" ? 1 : 0,
+        [updateApiDetail](int sel) {
+            config::get().catalogSource = (sel == 1) ? "kinopoisk" : "tmdb";
+            config::save();
+            tmdb::clearCache();
+            updateApiDetail();
+        });
+    list->addView(catSource);
+
     auto* tmdbKey = new brls::DetailCell();
     tmdbKey->setText(tr("API key"));
     tmdbKey->setDetailText(maskKey(cfg.tmdbApiKey));
@@ -1385,19 +1422,6 @@ brls::View* networkPane()
     });
     list->addView(tmdbKey);
 
-    auto* tmdbUrl = new brls::DetailCell();
-    tmdbUrl->setText(tr("API address"));
-
-    auto updateApiDetail = [tmdbUrl]() {
-        // What tmdb:: will actually call, shorn of the scheme and the "/3".
-        std::string base = tmdb::settings().apiBase;
-        size_t s = base.find("://");
-        if (s != std::string::npos) base.erase(0, s + 3);
-        if (base.size() >= 2 && base.compare(base.size() - 2, 2, "/3") == 0)
-            base.resize(base.size() - 2);
-        tmdbUrl->setDetailText(base);
-    };
-
     auto* tmdbProxy = new brls::BooleanCell();
     tmdbProxy->init(tr("TMDB proxy"), cfg.tmdbProxyEnabled, [updateApiDetail](bool on) {
         config::get().tmdbProxyEnabled = on;
@@ -1410,7 +1434,7 @@ brls::View* networkPane()
 
     auto* tmdbProxyUrl = new brls::DetailCell();
     tmdbProxyUrl->setText(tr("Proxy address"));
-    tmdbProxyUrl->setDetailText(cfg.tmdbProxyUrl.empty() ? tr("Built-in proxy") : cfg.tmdbProxyUrl);
+    tmdbProxyUrl->setDetailText(cfg.tmdbProxyUrl.empty() ? tr("Built-in (auto)") : cfg.tmdbProxyUrl);
     tmdbProxyUrl->registerClickAction([tmdbProxyUrl, updateApiDetail](brls::View*) {
         brls::Application::getImeManager()->openForText(
             [tmdbProxyUrl, updateApiDetail](std::string out) {
@@ -1418,7 +1442,7 @@ brls::View* networkPane()
                 config::get().tmdbProxyUrl = out;
                 config::save();
                 tmdb::clearCache();
-                tmdbProxyUrl->setDetailText(out.empty() ? tr("Built-in proxy") : out);
+                tmdbProxyUrl->setDetailText(out.empty() ? tr("Built-in (auto)") : out);
                 updateApiDetail();
             },
             tr("Proxy address"), "https://my-worker.workers.dev", 256,
@@ -1441,10 +1465,46 @@ brls::View* networkPane()
         return true;
     });
     list->addView(tmdbUrl);
+
+    auto* kpKey = new brls::DetailCell();
+    kpKey->setText(tr("Kinopoisk API key"));
+    kpKey->setDetailText(cfg.kpApiKey.empty() ? tr("Not set") : maskKey(cfg.kpApiKey));
+    kpKey->registerClickAction([kpKey, maskKey](brls::View*) {
+        brls::Application::getImeManager()->openForText(
+            [kpKey, maskKey](std::string out) {
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                config::get().kpApiKey = out;
+                config::save();
+                kpKey->setDetailText(out.empty() ? tr("Not set") : maskKey(out));
+            },
+            tr("Kinopoisk API key"), tr("Free key at kinopoiskapiunofficial.tech"), 256,
+            config::get().kpApiKey);
+        return true;
+    });
+    list->addView(kpKey);
+
+    auto* kpUrl = new brls::DetailCell();
+    kpUrl->setText(tr("Kinopoisk API address"));
+    kpUrl->setDetailText(cfg.kpApiUrl.empty() ? "kinopoiskapiunofficial.tech" : cfg.kpApiUrl);
+    kpUrl->registerClickAction([kpUrl, updateApiDetail](brls::View*) {
+        brls::Application::getImeManager()->openForText(
+            [kpUrl, updateApiDetail](std::string out) {
+                while (!out.empty() && (out.back() == ' ' || out.back() == '/')) out.pop_back();
+                config::get().kpApiUrl = out;
+                config::save();
+                kpUrl->setDetailText(out.empty() ? "kinopoiskapiunofficial.tech" : out);
+                updateApiDetail();
+            },
+            tr("Kinopoisk API address"), "https://kinopoiskapiunofficial.tech", 256,
+            config::get().kpApiUrl);
+        return true;
+    });
+    list->addView(kpUrl);
+
     list->addView(caption(
-        tr("The catalog on the Home tab comes from TMDB. The proxy routes API requests "
-           "and posters through Cloudflare Worker or mirror, which allows access in Russia. "
-           "Leave empty to use the built-in proxy. Changes apply when you reopen the Home tab.")));
+        tr("Choose TMDB (built-in auto-fallback proxy: rootu.top / Cloudflare Worker) "
+           "or Kinopoisk (works directly in Russia with a free key from "
+           "kinopoiskapiunofficial.tech). Changes apply when you reopen the Home tab.")));
 
     auto* tmdbTest = new AsyncButton();
     tmdbTest->setText(tr("Test connection"));
@@ -1452,7 +1512,9 @@ brls::View* networkPane()
     tmdbTest->registerClickAction([tmdbTest](brls::View*) {
         if (!tmdb::configured())
         {
-            note(tr("Enter the TMDB API key first."));
+            note(config::get().catalogSource == "kinopoisk"
+                     ? tr("Enter the Kinopoisk API key first.")
+                     : tr("Enter the TMDB API key first."));
             return true;
         }
         tmdbTest->setState(brls::ButtonState::DISABLED);
@@ -1478,11 +1540,11 @@ brls::View* networkPane()
     list->addView(tmdbTest);
 
     auto* tmdbClear = new brls::Button();
-    tmdbClear->setText(tr("Clear TMDB cache"));
+    tmdbClear->setText(tr("Clear catalog cache"));
     tmdbClear->setMargins(6.0f, 20.0f, 18.0f, 20.0f);
     tmdbClear->registerClickAction([](brls::View*) {
         tmdb::clearCache();
-        note(tr("TMDB cache cleared."));
+        note(tr("Catalog cache cleared."));
         return true;
     });
     list->addView(tmdbClear);

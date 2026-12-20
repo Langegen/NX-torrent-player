@@ -94,6 +94,7 @@ ${CXX:-g++} -O1 -g -Wall -std=c++17 \
 ${CXX:-g++} -O1 -g -Wall -std=c++17 \
     -DTMDB_NO_UI -Iapp \
     app/tmdb.cpp \
+    app/kinopoisk.cpp \
     app/json.cpp \
     pctest/test_tmdb.cpp \
     -o "$out/test_tmdb"

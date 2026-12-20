@@ -78,16 +78,16 @@ class LampacProvider : public IOnlineProvider
     bool testConnection(std::string& summaryMsg) override;
     LampacTestStatus testConnectionEx(std::string& detailMsg);
 
+    std::string buildQueryUrl(const std::string& endpointOrUrl,
+                              const content::Item& item,
+                              const std::string& kpId,
+                              int season, int episode) const;
+
   private:
     std::string pluginId;
     std::string pluginName;
     std::string base;
     std::string tok;
-
-    std::string buildQueryUrl(const std::string& endpointOrUrl,
-                              const content::Item& item,
-                              const std::string& kpId,
-                              int season, int episode) const;
 
     bool httpGetWithRch(const std::string& url,
                         std::string& resp,

@@ -350,6 +350,20 @@ int main()
         CHECK(!online::isBlockedBwaEventsResponse(R"([{"balanser":"veoveo","url":"/lite/veoveo"}])"));
     }
 
+    // 12. Synthetic Kinopoisk IDs never leak into Lampac's TMDB `id=` param
+    {
+        online::LampacProvider lp("bwa", "BWA", "https://rc.bwa.ad/online.js", "");
+        content::Item kpItem;
+        kpItem.kind   = content::Kind::Movie;
+        kpItem.kpId   = 301;
+        kpItem.tmdbId = content::makeKpSyntheticId(301);
+        kpItem.imdbId = "tt0133093";
+        kpItem.title  = "Матрица";
+        std::string q = lp.buildQueryUrl("/lite/events", kpItem, "", 0, 0);
+        CHECK(q.find("kinopoisk_id=301") != std::string::npos);
+        CHECK(q.find("id=1000000301") == std::string::npos);
+    }
+
     std::printf("test_online: ALL PASSED\n");
     return 0;
 }
