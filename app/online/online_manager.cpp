@@ -391,7 +391,10 @@ void discoverAllAsync(const content::Item& item, std::function<void(DiscoverResu
     workers::run([item, plugins = std::move(plugins), cb = std::move(cb)]() {
         if (http::isStopping()) return;
         DiscoverResult res;
-        res.kpId = loadCachedKp(item.tmdbId);
+        res.kpId = item.kpId > 0 ? std::to_string(item.kpId)
+                 : content::isKpSyntheticId(item.tmdbId)
+                     ? std::to_string(content::kpIdFromSynthetic(item.tmdbId))
+                     : loadCachedKp(item.tmdbId);
 
         // Try fetching KP ID from the first Lampac plugin if not cached yet.
         if (res.kpId.empty())
@@ -494,9 +497,16 @@ std::string buildEpisodeCallUrl(const BalancerInfo& balancer, const content::Ite
     if (cfg && cfg->kind == "nx_plugin")
     {
         addP("balancer", balancer.id);
-        if (item.tmdbId > 0) addP("tmdb_id", std::to_string(item.tmdbId));
+        if (item.tmdbId > 0 && !content::isKpSyntheticId(item.tmdbId))
+            addP("tmdb_id", std::to_string(item.tmdbId));
         addP("imdb_id", item.imdbId);
-        addP("kp_id", kpId);
+        std::string effectiveKp = kpId;
+        if (effectiveKp.empty())
+        {
+            int k = item.kpId > 0 ? item.kpId : content::kpIdFromSynthetic(item.tmdbId);
+            if (k > 0) effectiveKp = std::to_string(k);
+        }
+        addP("kp_id", effectiveKp);
         addP("type", item.isSeries() ? "series" : "movie");
         addP("title", item.title);
         addP("original_title", !item.originalTitle.empty() ? item.originalTitle : item.englishTitle);
@@ -507,9 +517,16 @@ std::string buildEpisodeCallUrl(const BalancerInfo& balancer, const content::Ite
         return u;
     }
 
-    if (item.tmdbId > 0) addP("id", std::to_string(item.tmdbId));
+    if (item.tmdbId > 0 && !content::isKpSyntheticId(item.tmdbId))
+        addP("id", std::to_string(item.tmdbId));
     addP("imdb_id", item.imdbId);
-    addP("kinopoisk_id", kpId);
+    std::string effectiveKp = kpId;
+    if (effectiveKp.empty())
+    {
+        int k = item.kpId > 0 ? item.kpId : content::kpIdFromSynthetic(item.tmdbId);
+        if (k > 0) effectiveKp = std::to_string(k);
+    }
+    addP("kinopoisk_id", effectiveKp);
     addP("title", item.title);
     addP("original_title", !item.originalTitle.empty() ? item.originalTitle : item.englishTitle);
     addP("year", item.year);
@@ -588,7 +605,10 @@ void resumeOnlineAsync(const content::Item& item,
     workers::run([cfg, item, ref, season, episode, resumeSec, episodesInSeason]() {
         if (http::isStopping()) return;
         auto prov = createProvider(cfg);
-        std::string kpId = loadCachedKp(item.tmdbId);
+        std::string kpId = item.kpId > 0 ? std::to_string(item.kpId)
+                         : content::isKpSyntheticId(item.tmdbId)
+                             ? std::to_string(content::kpIdFromSynthetic(item.tmdbId))
+                             : loadCachedKp(item.tmdbId);
         if (kpId.empty() && cfg.kind == "lampac")
         {
             kpId = static_cast<LampacProvider*>(prov.get())->fetchKpId(item);

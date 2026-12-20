@@ -741,9 +741,16 @@ std::string LampacProvider::buildQueryUrl(const std::string& endpointOrUrl,
                                           int season, int episode) const
 {
     std::string u = resolveRelativeUrl(base, endpointOrUrl);
-    if (item.tmdbId > 0) u = appendQueryParam(u, "id", std::to_string(item.tmdbId));
+    if (item.tmdbId > 0 && !content::isKpSyntheticId(item.tmdbId))
+        u = appendQueryParam(u, "id", std::to_string(item.tmdbId));
     if (!item.imdbId.empty()) u = appendQueryParam(u, "imdb_id", item.imdbId);
-    if (!kpId.empty()) u = appendQueryParam(u, "kinopoisk_id", kpId);
+    std::string effectiveKp = kpId;
+    if (effectiveKp.empty())
+    {
+        int k = item.kpId > 0 ? item.kpId : content::kpIdFromSynthetic(item.tmdbId);
+        if (k > 0) effectiveKp = std::to_string(k);
+    }
+    if (!effectiveKp.empty()) u = appendQueryParam(u, "kinopoisk_id", effectiveKp);
     if (!item.title.empty()) u = appendQueryParam(u, "title", item.title);
     std::string orig = !item.originalTitle.empty() ? item.originalTitle : item.englishTitle;
     if (!orig.empty()) u = appendQueryParam(u, "original_title", orig);
@@ -768,9 +775,13 @@ std::string LampacProvider::buildQueryUrl(const std::string& endpointOrUrl,
 
 std::string LampacProvider::fetchKpId(const content::Item& item)
 {
+    if (item.kpId > 0) return std::to_string(item.kpId);
+    if (content::isKpSyntheticId(item.tmdbId))
+        return std::to_string(content::kpIdFromSynthetic(item.tmdbId));
     if (base.empty() || (item.tmdbId <= 0 && item.imdbId.empty())) return "";
     std::string u = base + "/externalids?serial=" + std::string(item.isSeries() ? "1" : "0");
-    if (item.tmdbId > 0) u += "&id=" + std::to_string(item.tmdbId);
+    if (item.tmdbId > 0 && !content::isKpSyntheticId(item.tmdbId))
+        u += "&id=" + std::to_string(item.tmdbId);
     if (!item.imdbId.empty()) u += "&imdb_id=" + pctEncode(item.imdbId);
     if (!tok.empty()) u += "&token=" + pctEncode(tok);
 

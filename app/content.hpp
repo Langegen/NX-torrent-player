@@ -12,6 +12,11 @@
 namespace content
 {
 
+constexpr int kKpIdBase = 1000000000;
+inline bool isKpSyntheticId(int id) { return id >= kKpIdBase; }
+inline int kpIdFromSynthetic(int id) { return isKpSyntheticId(id) ? (id - kKpIdBase) : 0; }
+inline int makeKpSyntheticId(int kpId) { return kpId > 0 ? (kKpIdBase + kpId) : 0; }
+
 enum class Kind
 {
     Movie,
@@ -22,6 +27,7 @@ struct Item
 {
     Kind kind = Kind::Movie;
     int tmdbId = 0;
+    int kpId = 0;
     std::string imdbId;         // "tt1234567"; often only known after details
     std::string title;          // in the UI language when TMDB has it
     std::string originalTitle;
@@ -48,9 +54,12 @@ struct Item
     bool isSeries() const { return kind == Kind::Series; }
     // "movie" / "series": Stremio's names for the two.
     const char* stremioType() const { return isSeries() ? "series" : "movie"; }
-    // A stable id for caches (posters): "tmdb_movie_123".
+    // A stable id for caches (posters): "tmdb_movie_123" or "kp_movie_301".
     std::string key() const
     {
+        if (isKpSyntheticId(tmdbId))
+            return std::string(isSeries() ? "kp_tv_" : "kp_movie_") +
+                   std::to_string(kpIdFromSynthetic(tmdbId));
         return std::string(isSeries() ? "tmdb_tv_" : "tmdb_movie_") +
                std::to_string(tmdbId);
     }
@@ -89,7 +98,12 @@ struct Person
     std::string name;
     std::string role;        // character name for actors, or job/role for crew ("Director", "Creator")
     std::string profileUrl;  // TMDB image URL
-    std::string key() const { return "tmdb_person_" + std::to_string(id); }
+    std::string key() const
+    {
+        if (isKpSyntheticId(id))
+            return "kp_person_" + std::to_string(kpIdFromSynthetic(id));
+        return "tmdb_person_" + std::to_string(id);
+    }
 };
 
 // A film or a show with everything the card needs.

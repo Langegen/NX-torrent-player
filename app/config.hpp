@@ -204,6 +204,13 @@ struct Config
     bool tmdbProxyEnabled = false;
     bool tmdbProxyUserSet = false;
 
+    // Catalog source: "tmdb" (default, with built-in proxy auto-fallback) or
+    // "kinopoisk" (kinopoiskapiunofficial.tech, works directly in Russia with
+    // a free user API key).
+    std::string catalogSource = "tmdb";
+    std::string kpApiKey = "";
+    std::string kpApiUrl = "";
+
     // Cloud synchronization (Google Drive / WebDAV)
     std::string syncProvider = "none";  // "none", "gdrive", "webdav"
     bool syncAuto = true;

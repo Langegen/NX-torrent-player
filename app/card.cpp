@@ -47,10 +47,10 @@ std::string runtimeText(int min)
     return std::to_string(min / 60) + tr(" h ") + std::to_string(min % 60) + tr(" min");
 }
 
-std::string ratingText(double r)
+std::string ratingText(double r, bool isKp = false)
 {
     char b[16];
-    std::snprintf(b, sizeof(b), "TMDB %.1f", r);
+    std::snprintf(b, sizeof(b), "%s %.1f", isKp ? "KP" : "TMDB", r);
     return b;
 }
 
@@ -846,7 +846,8 @@ class CardView : public brls::Box
             row2->setAlignItems(brls::AlignItems::CENTER);
         }
 
-        if (it.rating > 0.05) row1->addView(ui::chip(ratingText(it.rating), true));
+        if (it.rating > 0.05)
+            row1->addView(ui::chip(ratingText(it.rating, content::isKpSyntheticId(it.tmdbId)), true));
         if (!st->imdbRating.empty())
             row1->addView(ui::chip("IMDb " + st->imdbRating, nvgRGB(0xf5, 0xc5, 0x18),
                                    nvgRGB(0x10, 0x10, 0x10)));

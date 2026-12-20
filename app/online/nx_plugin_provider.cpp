@@ -320,9 +320,16 @@ PageResult NxPluginProvider::fetch(const BalancerInfo& balancer, const std::stri
     if (overrideUrl.empty())
     {
         addP("balancer", balancer.id);
-        if (item.tmdbId > 0) addP("tmdb_id", std::to_string(item.tmdbId));
+        if (item.tmdbId > 0 && !content::isKpSyntheticId(item.tmdbId))
+            addP("tmdb_id", std::to_string(item.tmdbId));
         addP("imdb_id", item.imdbId);
-        addP("kp_id", kpId);
+        std::string effectiveKp = kpId;
+        if (effectiveKp.empty())
+        {
+            int k = item.kpId > 0 ? item.kpId : content::kpIdFromSynthetic(item.tmdbId);
+            if (k > 0) effectiveKp = std::to_string(k);
+        }
+        addP("kp_id", effectiveKp);
         addP("type", item.isSeries() ? "series" : "movie");
         addP("title", item.title);
         addP("original_title", !item.originalTitle.empty() ? item.originalTitle : item.englishTitle);

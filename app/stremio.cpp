@@ -1,4 +1,5 @@
 #include "stremio.hpp"
+#include "tmdb.hpp"
 
 #include <webp/decode.h>
 
@@ -1293,7 +1294,33 @@ static void downloadImageAsync(const std::string& id, const std::string& url,
         std::string body, err;
         // Ask for a format stb_image can actually decode.
         static const char* kAcceptImg = "Accept: image/jpeg,image/png;q=0.9";
+        auto hasImageMagic = [](const std::string& data) {
+            auto bb = [&](size_t i) {
+                return i < data.size() ? (unsigned char)data[i] : 0u;
+            };
+            bool jpeg = bb(0) == 0xFF && bb(1) == 0xD8;
+            bool png  = bb(0) == 0x89 && bb(1) == 'P' && bb(2) == 'N' && bb(3) == 'G';
+            bool gif  = bb(0) == 'G' && bb(1) == 'I' && bb(2) == 'F';
+            bool bmp  = bb(0) == 'B' && bb(1) == 'M';
+            bool webp = bb(0) == 'R' && bb(1) == 'I' && bb(2) == 'F' && bb(3) == 'F' &&
+                        data.size() > 12 && data.compare(8, 4, "WEBP") == 0;
+            return jpeg || png || gif || bmp || webp;
+        };
         bool ok = http::get(url, body, err, kAcceptImg);
+        if (!ok || !hasImageMagic(body))
+        {
+            for (const auto& fb : tmdb::imageFallbackUrls(url))
+            {
+                std::string fbBody, fbErr;
+                if (http::get(fb, fbBody, fbErr, kAcceptImg) && hasImageMagic(fbBody))
+                {
+                    body = std::move(fbBody);
+                    err.clear();
+                    ok = true;
+                    break;
+                }
+            }
+        }
 
         // A poster host answering with an HTML error page would be cached as a
         // corrupt file forever (a hit never revalidates), so check the magic

@@ -468,6 +468,11 @@ void load()
     {
         cfg.tmdbProxyUrl.clear();
     }
+    cfg.catalogSource = readStr(body, "catalogSource", cfg.catalogSource);
+    if (cfg.catalogSource != "tmdb" && cfg.catalogSource != "kinopoisk")
+        cfg.catalogSource = "tmdb";
+    cfg.kpApiKey      = readStr(body, "kpApiKey", cfg.kpApiKey);
+    cfg.kpApiUrl      = readStr(body, "kpApiUrl", cfg.kpApiUrl);
     cfg.syncProvider = readStr(body, "syncProvider", cfg.syncProvider);
     cfg.syncAuto     = readBool(body, "syncAuto", cfg.syncAuto);
     cfg.syncLastTime = readInt64(body, "syncLastTime", cfg.syncLastTime);
@@ -618,6 +623,9 @@ bool save()
     // Only a choice the user made is kept: otherwise the proxy keeps following
     // the UI language.
     if (cfg.tmdbProxyUserSet) kv("tmdbProxyEnabled", b(cfg.tmdbProxyEnabled));
+    kv("catalogSource", jsonStr(cfg.catalogSource));
+    kv("kpApiKey", jsonStr(cfg.kpApiKey));
+    kv("kpApiUrl", jsonStr(cfg.kpApiUrl));
     kv("syncProvider", jsonStr(cfg.syncProvider));
     kv("syncAuto", b(cfg.syncAuto));
     kv("syncLastTime", std::to_string(cfg.syncLastTime));

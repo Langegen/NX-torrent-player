@@ -54,6 +54,10 @@ std::string imageUrl(const std::string& imageBase, const char* size,
 // Rewrites persisted legacy proxy image URLs (dead rootu.top) onto imageBase.
 std::string rewriteLegacyImageUrl(const std::string& url, const std::string& imageBase);
 
+// Returns ordered fallback mirror URLs for a TMDB image URL (e.g. rootu.top ->
+// imagetmdb.cub.black -> Cloudflare Worker). Empty for non-TMDB image URLs.
+std::vector<std::string> imageFallbackUrls(const std::string& url);
+
 // TMDB's own error text from an error body ("Invalid API key: ..."), or "".
 std::string errorMessage(const std::string& body);
 

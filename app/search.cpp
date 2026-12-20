@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "collection.hpp"  // PosterGrid
+#include "config.hpp"
 #include "i18n.hpp"
 #include "platform_ui.hpp"
 #include "theme.hpp"
@@ -602,7 +603,9 @@ void openCatalogSearch()
 {
     if (!tmdb::configured())
     {
-        auto* d = new brls::Dialog(tr("The catalog needs a TMDB key"));
+        auto* d = new brls::Dialog(config::get().catalogSource == "kinopoisk"
+                                       ? tr("The catalog needs a Kinopoisk API key")
+                                       : tr("The catalog needs a TMDB key"));
         d->addButton("OK", []() {});
         d->open();
         return;

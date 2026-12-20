@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <thread>
@@ -23,6 +24,7 @@
 #include "appdata.hpp"
 #include "config.hpp"
 #include "i18n.hpp"
+#include "kinopoisk.hpp"
 #include "workers.hpp"
 #endif
 
@@ -33,6 +35,9 @@
 #define TMDB_PROXY_URL ""
 #endif
 static const char* const kDefaultApiKey = "8cf43ad9c085135b9479ad5cf6bbcbda";
+static const char* const kBuiltinRootuApi = "http://tmdb-api.rootu.top/3";
+static const char* const kBuiltinRootuImg = "http://tmdb-img.rootu.top/t/p";
+static const char* const kBuiltinCubImg   = "https://imagetmdb.cub.black";
 static const char* const kDefaultProxyUrl = "https://nx-tmdb-proxy.langegen.workers.dev";
 
 namespace tmdb
@@ -123,6 +128,48 @@ std::string rewriteLegacyImageUrl(const std::string& url, const std::string& ima
         }
     }
     return url;
+}
+
+std::vector<std::string> imageFallbackUrls(const std::string& url)
+{
+    size_t tp = url.find("/t/p/");
+    if (tp == std::string::npos) return {};
+    size_t sch = url.find("://");
+    if (sch == std::string::npos || sch + 3 >= tp) return {};
+    std::string host = url.substr(sch + 3, tp - (sch + 3));
+
+    std::string buildHost;
+    std::string buildOrigin = TMDB_PROXY_URL;
+    while (!buildOrigin.empty() && buildOrigin.back() == '/') buildOrigin.pop_back();
+    if (buildOrigin.size() >= 2 && buildOrigin.substr(buildOrigin.size() - 2) == "/3")
+        buildOrigin.resize(buildOrigin.size() - 2);
+    if (!buildOrigin.empty())
+    {
+        size_t bs = buildOrigin.find("://");
+        if (bs != std::string::npos) buildHost = buildOrigin.substr(bs + 3);
+    }
+
+    bool known = (host == "tmdb-img.rootu.top" ||
+                  host == "imagetmdb.cub.black" ||
+                  host == "nx-tmdb-proxy.langegen.workers.dev" ||
+                  host == "image.tmdb.org" ||
+                  (!buildHost.empty() && host == buildHost));
+    if (!known) return {};
+
+    std::string path = url.substr(tp);
+    std::vector<std::string> origins = {
+        "http://tmdb-img.rootu.top",
+        kBuiltinCubImg,
+        !buildOrigin.empty() ? buildOrigin : std::string(kDefaultProxyUrl),
+    };
+    std::vector<std::string> out;
+    for (const auto& o : origins)
+    {
+        std::string cand = o + path;
+        if (cand != url && std::find(out.begin(), out.end(), cand) == out.end())
+            out.push_back(std::move(cand));
+    }
+    return out;
 }
 
 std::string errorMessage(const std::string& body)
@@ -640,6 +687,44 @@ const std::vector<std::pair<int, const char*>>& genres(content::Kind kind)
 // ============================================================================
 #ifndef TMDB_NO_UI
 
+namespace
+{
+// 0 = rootu.top (direct HTTP, avoids Cloudflare blocks in Russia),
+// 1 = Cloudflare Worker fallback (TMDB_PROXY_URL / kDefaultProxyUrl).
+std::atomic<int> g_builtinProxySlot{ 0 };
+
+void applyProxyBase(Settings& s, std::string p)
+{
+    while (!p.empty() && p.back() == '/') p.pop_back();
+    if (p.size() >= 2 && p.substr(p.size() - 2) == "/3")
+    {
+        s.apiBase = p;
+        s.imageBase = p.substr(0, p.size() - 2) + "/t/p";
+    }
+    else
+    {
+        s.apiBase = p + "/3";
+        s.imageBase = p + "/t/p";
+    }
+}
+
+void applyBuiltinSlot(Settings& s, int slot, const config::Config& c)
+{
+    if (slot == 0)
+    {
+        s.apiBase = kBuiltinRootuApi;
+        s.imageBase = kBuiltinRootuImg;
+    }
+    else
+    {
+        std::string wp = TMDB_PROXY_URL;
+        if (wp.empty()) wp = kDefaultProxyUrl;
+        applyProxyBase(s, wp);
+    }
+    if (!c.tmdbImageUrl.empty()) s.imageBase = c.tmdbImageUrl;
+}
+} // namespace
+
 Settings settings()
 {
     const config::Config& c = config::get();
@@ -651,20 +736,10 @@ Settings settings()
 
     if (c.tmdbProxyEnabled)
     {
-        std::string p = c.tmdbProxyUrl;
-        if (p.empty()) p = std::string(TMDB_PROXY_URL);
-        if (p.empty()) p = std::string(kDefaultProxyUrl);
-        while (!p.empty() && p.back() == '/') p.pop_back();
-        if (p.size() >= 2 && p.substr(p.size() - 2) == "/3")
-        {
-            s.apiBase = p;
-            s.imageBase = p.substr(0, p.size() - 2) + "/t/p";
-        }
+        if (!c.tmdbProxyUrl.empty())
+            applyProxyBase(s, c.tmdbProxyUrl);
         else
-        {
-            s.apiBase = p + "/3";
-            s.imageBase = p + "/t/p";
-        }
+            applyBuiltinSlot(s, g_builtinProxySlot.load(std::memory_order_acquire), c);
     }
     if (!c.tmdbApiUrl.empty()) s.apiBase = c.tmdbApiUrl;
     if (!c.tmdbImageUrl.empty()) s.imageBase = c.tmdbImageUrl;
@@ -672,7 +747,11 @@ Settings settings()
     return s;
 }
 
-bool configured() { return !settings().apiKey.empty(); }
+bool configured()
+{
+    if (kinopoisk::active()) return kinopoisk::configured();
+    return !settings().apiKey.empty();
+}
 
 std::string rowPath(Row row)
 {
@@ -794,6 +873,33 @@ bool fetchCached(const Settings& s, const std::string& url, long ttlSec,
     return false;
 }
 
+bool fetchWithFallback(Settings& s, const std::string& path,
+                       const std::vector<std::pair<std::string, std::string>>& params,
+                       long ttlSec, std::string& body, std::string& err)
+{
+    std::string url = requestUrl(s, path, params);
+    if (fetchCached(s, url, ttlSec, body, err)) return true;
+
+    const config::Config& c = config::get();
+    bool canFallback = c.tmdbProxyEnabled && c.tmdbProxyUrl.empty() && c.tmdbApiUrl.empty() &&
+                       err.rfind("TMDB: ", 0) != 0;
+    if (!canFallback) return false;
+
+    int alt = 1 - g_builtinProxySlot.load(std::memory_order_acquire);
+    Settings altS = s;
+    applyBuiltinSlot(altS, alt, c);
+    std::string altUrl = requestUrl(altS, path, params);
+    std::string altErr;
+    if (fetchCached(altS, altUrl, ttlSec, body, altErr))
+    {
+        g_builtinProxySlot.store(alt, std::memory_order_release);
+        s = std::move(altS);
+        brls::Logger::info("[tmdb] switched built-in proxy to {}", s.apiBase);
+        return true;
+    }
+    return false;
+}
+
 constexpr long kListTtl          = 6 * 3600;       // rows change daily at most
 constexpr long kDetailsTtl       = 3 * 24 * 3600;  // movies rarely change
 constexpr long kSeriesDetailsTtl = 6 * 3600;       // ongoing series air dates stay fresh
@@ -811,11 +917,10 @@ void fetchList(const std::string& path,
         done(r);
         return;
     }
-    std::string url = requestUrl(s, path, params);
-    workers::run([s, url, kind, ttl, done]() {
+    workers::run([s, path, params, kind, ttl, done]() mutable {
         ListResult r;
         std::string body;
-        if (fetchCached(s, url, ttl, body, r.error))
+        if (fetchWithFallback(s, path, params, ttl, body, r.error))
         {
             r.items      = parseList(body, s.imageBase, kind);
             r.ok         = true;
@@ -832,9 +937,8 @@ void fetchList(const std::string& path,
                                            std::to_string(it.tmdbId);
                     Settings enSettings = s;
                     enSettings.language = "en-US";
-                    std::string enUrl = requestUrl(enSettings, itemPath);
                     std::string enBody, enErr;
-                    if (fetchCached(enSettings, enUrl, kDetailsTtl, enBody, enErr))
+                    if (fetchWithFallback(enSettings, itemPath, {}, kDetailsTtl, enBody, enErr))
                     {
                         std::string enTop = json::topLevel(enBody);
                         std::string enTitle = json::str(enTop, it.isSeries() ? "name" : "title");
@@ -883,6 +987,11 @@ ListQuery genreQuery(content::Kind kind, int genreId)
 
 void fetchQueryAsync(const ListQuery& q, int page, std::function<void(ListResult)> done)
 {
+    if (kinopoisk::active())
+    {
+        kinopoisk::fetchQueryAsync(q, page, std::move(done));
+        return;
+    }
     auto params = q.params;
     if (page > 1) params.push_back({ "page", std::to_string(page) });
     bool search = q.path.rfind("/search/", 0) == 0;
@@ -891,7 +1000,7 @@ void fetchQueryAsync(const ListQuery& q, int page, std::function<void(ListResult
 
 void fetchRowAsync(Row row, std::function<void(ListResult)> done)
 {
-    fetchList(rowPath(row), {}, rowKind(row), kListTtl, std::move(done));
+    fetchQueryAsync(rowQuery(row), 1, std::move(done));
 }
 
 void fetchPathAsync(const std::string& path,
@@ -921,17 +1030,24 @@ void searchAsync(const std::string& query, std::function<void(ListResult)> done)
 void fetchDetailsAsync(content::Kind kind, int id,
                        std::function<void(DetailsResult)> done)
 {
+    if (content::isKpSyntheticId(id))
+    {
+        kinopoisk::fetchDetailsAsync(kind, content::kpIdFromSynthetic(id), std::move(done));
+        return;
+    }
     Settings s = settings();
     std::string path = std::string(kind == content::Kind::Series ? "/tv/" : "/movie/") +
                        std::to_string(id);
-    std::string url = requestUrl(s, path, { { "append_to_response", "external_ids,credits,recommendations,translations" } });
-    workers::run([s, url, kind, done]() {
+    std::vector<std::pair<std::string, std::string>> params = {
+        { "append_to_response", "external_ids,credits,recommendations,translations" }
+    };
+    workers::run([s, path, params, kind, done]() mutable {
         DetailsResult r;
         std::string body;
         long ttl = (kind == content::Kind::Series) ? kSeriesDetailsTtl : kDetailsTtl;
         if (s.apiKey.empty())
             r.error = "no TMDB key";
-        else if (fetchCached(s, url, ttl, body, r.error))
+        else if (fetchWithFallback(s, path, params, ttl, body, r.error))
         {
             r.ok = parseDetails(body, kind, s.imageBase, r.details);
             if (!r.ok) r.error = "unexpected answer from TMDB";
@@ -943,6 +1059,11 @@ void fetchDetailsAsync(content::Kind kind, int id,
 void fetchPersonCreditsAsync(int personId, bool isDirector,
                              std::function<void(ListResult)> done)
 {
+    if (content::isKpSyntheticId(personId))
+    {
+        kinopoisk::fetchPersonCreditsAsync(content::kpIdFromSynthetic(personId), isDirector, std::move(done));
+        return;
+    }
     Settings s = settings();
     if (s.apiKey.empty())
     {
@@ -951,11 +1072,11 @@ void fetchPersonCreditsAsync(int personId, bool isDirector,
         done(r);
         return;
     }
-    std::string url = requestUrl(s, "/person/" + std::to_string(personId) + "/combined_credits");
-    workers::run([s, url, isDirector, done]() {
+    std::string path = "/person/" + std::to_string(personId) + "/combined_credits";
+    workers::run([s, path, isDirector, done]() mutable {
         ListResult r;
         std::string body;
-        if (fetchCached(s, url, kListTtl, body, r.error))
+        if (fetchWithFallback(s, path, {}, kListTtl, body, r.error))
         {
             r.items      = parsePersonCredits(body, s.imageBase, isDirector);
             r.ok         = true;
@@ -970,9 +1091,8 @@ void fetchPersonCreditsAsync(int personId, bool isDirector,
                                            std::to_string(it.tmdbId);
                     Settings enSettings = s;
                     enSettings.language = "en-US";
-                    std::string enUrl = requestUrl(enSettings, itemPath);
                     std::string enBody, enErr;
-                    if (fetchCached(enSettings, enUrl, kDetailsTtl, enBody, enErr))
+                    if (fetchWithFallback(enSettings, itemPath, {}, kDetailsTtl, enBody, enErr))
                     {
                         std::string enTop = json::topLevel(enBody);
                         std::string enTitle = json::str(enTop, it.isSeries() ? "name" : "title");
@@ -993,15 +1113,20 @@ void fetchPersonCreditsAsync(int personId, bool isDirector,
 
 void fetchSeasonAsync(int tvId, int season, std::function<void(SeasonResult)> done)
 {
+    if (content::isKpSyntheticId(tvId))
+    {
+        kinopoisk::fetchSeasonAsync(content::kpIdFromSynthetic(tvId), season, std::move(done));
+        return;
+    }
     Settings s = settings();
-    std::string url = requestUrl(s, "/tv/" + std::to_string(tvId) + "/season/" +
-                                        std::to_string(season));
-    workers::run([s, url, done]() {
+    std::string path = "/tv/" + std::to_string(tvId) + "/season/" +
+                       std::to_string(season);
+    workers::run([s, path, done]() mutable {
         SeasonResult r;
         std::string body;
         if (s.apiKey.empty())
             r.error = "no TMDB key";
-        else if (fetchCached(s, url, kSeriesDetailsTtl, body, r.error))
+        else if (fetchWithFallback(s, path, {}, kSeriesDetailsTtl, body, r.error))
         {
             r.episodes = parseSeason(body, s.imageBase);
             r.ok       = true;
@@ -1029,6 +1154,7 @@ int64_t cacheBytes()
 
 void clearCache(std::function<void()> done)
 {
+    g_builtinProxySlot.store(0, std::memory_order_release);
     workers::run([done]() {
         if (DIR* d = opendir(APPDATA_TMDB))
         {

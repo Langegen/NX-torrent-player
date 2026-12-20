@@ -8,6 +8,7 @@
 
 #include "card.hpp"
 #include "collection.hpp"
+#include "config.hpp"
 #include "history.hpp"
 #include "i18n.hpp"
 #include "library.hpp"
@@ -76,7 +77,8 @@ std::string heroMeta(const content::Item& it)
     if (it.rating > 0.05)
     {
         char b[16];
-        std::snprintf(b, sizeof(b), "TMDB %.1f", it.rating);
+        std::snprintf(b, sizeof(b), "%s %.1f",
+                      content::isKpSyntheticId(it.tmdbId) ? "KP" : "TMDB", it.rating);
         add(b);
     }
     return m;
@@ -383,12 +385,24 @@ class HomeRoot : public brls::Box
             tmdb::fetchQueryAsync(trend.query, 1, [this, trending, trend, a = alive](tmdb::ListResult r) {
                 if (!*a) return;
                 fillRow(trending, r, trend);
+                bool heroBuilt = false;
                 for (const auto& it : r.items)
                     if (!it.backdropUrl.empty())
                     {
                         buildHero(it);
+                        heroBuilt = true;
                         break;
                     }
+                if (!heroBuilt)
+                {
+                    for (auto it : r.items)
+                        if (!it.posterUrlLarge.empty())
+                        {
+                            it.backdropUrl = it.posterUrlLarge;
+                            buildHero(it);
+                            break;
+                        }
+                }
             });
             rows = { rowOf("Popular movies", tmdb::Row::PopularMovies),
                      rowOf("Popular shows", tmdb::Row::PopularSeries),
@@ -742,11 +756,17 @@ class HomeRoot : public brls::Box
         box->setPadding(24.0f, 28.0f, 24.0f, 28.0f);
         box->setCornerRadius(14.0f);
         box->setBackgroundColor(theme::scrim(20));
-        box->addView(textLabel(tr("The catalog needs a TMDB key"), 24.0f, theme::text()));
+        bool kp = config::get().catalogSource == "kinopoisk";
+        box->addView(textLabel(
+            kp ? tr("The catalog needs a Kinopoisk API key")
+               : tr("The catalog needs a TMDB key"),
+            24.0f, theme::text()));
         auto* l = textLabel(
-            tr("Get a free API key at themoviedb.org (Settings -> API) and enter it in "
-               "Options -> Network. Where TMDB is blocked, set a proxy or a mirror there "
-               "too."),
+            kp ? tr("Get a free API key at kinopoiskapiunofficial.tech and enter it in "
+                    "Options -> Network.")
+               : tr("Get a free API key at themoviedb.org (Settings -> API) and enter it in "
+                    "Options -> Network. Where TMDB is blocked, set a proxy or a mirror there "
+                    "too."),
             17.0f, theme::textBody());
         l->setMarginTop(10.0f);
         box->addView(l);
