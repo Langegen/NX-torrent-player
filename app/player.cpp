@@ -890,7 +890,7 @@ bool MpvView::startMpv()
     // languages this app offers; a Cyrillic or Greek subtitle would still need
     // its own, which is a setting nobody has asked for yet.
     mpv_set_option_string(mpv, "sub-codepage",
-                          (i18n::lang() == "ru" || config::preferredSubLang() == "ru")
+                          (i18n::lang() == "ru" || i18n::lang() == "uk" || config::preferredSubLang() == "ru")
                               ? "cp1251"
                               : "cp1252");
     mpv_set_option_string(mpv, "cache", "yes");

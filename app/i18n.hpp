@@ -21,7 +21,7 @@ namespace i18n
 // config::load() and before any view exists.
 void load();
 
-// The active language, as stored in config: "en", "fr" or "ru".
+// The active language, as stored in config: "en", "fr", "ru" or "uk".
 const std::string& lang();
 
 // True when the active language has letters the bundled UI font lacks

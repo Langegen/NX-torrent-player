@@ -2731,7 +2731,7 @@ int main(int argc, char* argv[])
     // follow the console language unless told otherwise: tell it the app's,
     // so a Russian UI on an English console does not end in "Back".
     brls::Platform::APP_LOCALE_DEFAULT =
-        i18n::lang() == "ru" ? "ru" : i18n::lang() == "fr" ? "fr" : "en-US";
+        i18n::lang() == "ru" ? "ru" : i18n::lang() == "uk" ? "uk" : i18n::lang() == "fr" ? "fr" : "en-US";
 
     if (!brls::Application::init())
     {
