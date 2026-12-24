@@ -76,7 +76,7 @@ Films and shows can be picked from a TMDB catalog, Lampa-style, with releases fo
 - Updates are downloaded and checked in the app.
 
 ### 🌍 Languages
-Russian, English and French. The console's language is used by default; change it in **Options → General → Language**.
+Russian, Ukrainian, English and French. The console's language is used by default; change it in **Options → General → Language**.
 
 ---
 
