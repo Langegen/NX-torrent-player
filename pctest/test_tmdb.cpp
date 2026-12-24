@@ -472,6 +472,7 @@ static void test_episode_air_dates()
 
     CHECK(content::formatAirDate("2026-12-19", "ru") == "19 дек 2026");
     CHECK(content::formatAirDate("2026-05-03", "ru") == "3 мая 2026");
+    CHECK(content::formatAirDate("2026-12-19", "uk") == "19 гру 2026");
     CHECK(content::formatAirDate("2026-12-19", "en") == "Dec 19, 2026");
     CHECK(content::formatAirDate("2026-12-19", "fr") == "19 déc. 2026");
     CHECK(content::formatAirDate("2026-12-19T20:00:00.000Z", "ru") == "19 дек 2026");

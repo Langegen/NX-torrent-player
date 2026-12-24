@@ -970,12 +970,19 @@ void load()
         for (size_t i = 0; i < i18n_tables::kRuCount; i++)
             (*g_table)[i18n_tables::kRu[i].en] = i18n_tables::kRu[i].tr;
     }
+    else if (g_lang == "uk")
+    {
+        g_table = new std::unordered_map<std::string, const char*>();
+        g_table->reserve(i18n_tables::kUkCount * 2);
+        for (size_t i = 0; i < i18n_tables::kUkCount; i++)
+            (*g_table)[i18n_tables::kUk[i].en] = i18n_tables::kUk[i].tr;
+    }
 }
 
 bool needsSystemFont()
 {
     // The bundled Space Grotesk covers Latin only.
-    return g_lang == "ru";
+    return g_lang == "ru" || g_lang == "uk";
 }
 
 const std::string& lang()
@@ -985,7 +992,7 @@ const std::string& lang()
 
 const std::vector<std::string>& langIds()
 {
-    static const std::vector<std::string> v = { "auto", "en", "fr", "ru" };
+    static const std::vector<std::string> v = { "auto", "en", "fr", "ru", "uk" };
     return v;
 }
 
@@ -996,11 +1003,12 @@ const std::vector<std::string>& langLabels()
     // console entry names what it resolved to, in that language.
     static const std::vector<std::string> v = [] {
         const std::string c = config::effectiveUiLang("auto");
-        const char* name = c == "ru" ? "Русский" : c == "fr" ? "Français" : "English";
+        const char* name = c == "ru" ? "Русский" : c == "uk" ? "Українська"
+                         : c == "fr" ? "Français" : "English";
         const char* prefix = platform_ui::isMobile() ? tr("System language")
                                                      : tr("Console language");
         return std::vector<std::string>{ std::string(prefix) + " (" + name + ")",
-                                         "English", "Français", "Русский" };
+                                         "English", "Français", "Русский", "Українська" };
     }();
     return v;
 }

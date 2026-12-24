@@ -1,0 +1,17 @@
+{
+    "hints": {
+        "ok": "OK",
+        "back": "Назад",
+        "exit": "Закрити",
+        "on": "Увімк.",
+        "off": "Вимк."
+    },
+
+    "crash_frame": {
+        "button": "OK"
+    },
+
+    "thumbnail_sidebar": {
+        "save": "Зберегти"
+    }
+}

@@ -133,7 +133,7 @@ struct Config
 
     // The UI language, as an i18n::langIds() id: "auto" (the console's own
     // language when we have a table for it, English otherwise -- the default),
-    // "en", "fr" or "ru". Read at startup only (see i18n::load()): the strings
+    // "en", "fr", "ru" or "uk". Read at startup only (see i18n::load()): the strings
     // are taken when a view is built, and the header, tab bar and browser are
     // built once.
     std::string language = "auto";
@@ -265,7 +265,7 @@ const std::vector<std::string>& endActionLabels();
 // Volume leveling mode labels for Options (0 = Off, 1 = Standard, 2 = Strong).
 std::vector<std::string> audioLevelingLabels();
 
-// The UI language with "auto" resolved: "en", "fr" or "ru".
+// The UI language with "auto" resolved: "en", "fr", "ru" or "uk".
 std::string effectiveUiLang(const std::string& setting);
 
 // The live settings. Mutate, then call save().

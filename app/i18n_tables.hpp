@@ -16,4 +16,7 @@ struct Pair
 extern const Pair kRu[];
 extern const size_t kRuCount;
 
+extern const Pair kUk[];
+extern const size_t kUkCount;
+
 } // namespace i18n_tables

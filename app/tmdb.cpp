@@ -50,6 +50,7 @@ namespace tmdb
 std::string languageFor(const std::string& uiLang)
 {
     if (uiLang == "ru") return "ru-RU";
+    if (uiLang == "uk") return "uk-UA";
     if (uiLang == "fr") return "fr-FR";
     return "en-US";
 }

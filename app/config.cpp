@@ -256,6 +256,7 @@ std::string consoleLang()
     LANGID lid = GetUserDefaultUILanguage();
     int prim = PRIMARYLANGID(lid);
     if (prim == LANG_RUSSIAN) return "ru";
+    if (prim == LANG_UKRAINIAN) return "uk";
     if (prim == LANG_FRENCH) return "fr";
 #endif
     return "en";
@@ -266,7 +267,7 @@ std::string effectiveUiLang(const std::string& setting)
 {
     std::string l = setting == "auto" || setting.empty() ? consoleLang() : setting;
     // Only the languages we have a table for; anything else is English.
-    if (l == "ru" || l == "fr" || l == "en") return l;
+    if (l == "ru" || l == "uk" || l == "fr" || l == "en") return l;
     return "en";
 }
 

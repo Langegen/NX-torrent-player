@@ -130,6 +130,7 @@ inline bool parseIsoDate(const std::string& iso, int& y, int& m, int& d)
 
 // Formats "YYYY-MM-DD" (or ISO-8601) into a compact localized date string:
 //   ru -> "19 дек 2026"
+//   uk -> "19 гру 2026"
 //   fr -> "19 déc. 2026"
 //   en -> "Dec 19, 2026"
 inline std::string formatAirDate(const std::string& iso, const std::string& lang = "en")
@@ -156,6 +157,14 @@ inline std::string formatAirDate(const std::string& iso, const std::string& lang
             "\xD0\xBD\xD0\xBE\xD1\x8F", "\xD0\xB4\xD0\xB5\xD0\xBA"
         };
         std::snprintf(buf, sizeof(buf), "%d %s %d", d, kRu[m - 1], y);
+    }
+    else if (lang == "uk")
+    {
+        static const char* const kUk[] = {
+            "січ", "лют", "бер", "кві", "тра", "чер",
+            "лип", "сер", "вер", "жов", "лис", "гру"
+        };
+        std::snprintf(buf, sizeof(buf), "%d %s %d", d, kUk[m - 1], y);
     }
     else if (lang == "fr")
     {
